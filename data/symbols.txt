@@ -1,0 +1,5 @@
+# What is known about the game, by address of the reference version (hex): name and a short
+# description; "?" marks a guess. Only addresses, names and descriptions: nothing of the EXE.
+# 0x401000 entry_example  the program's entry
+0x494040 error_handler  the game's error handler: ecx the message, edx its code (1..0x31); a message box for some codes
+0x4c8930 set_error_handler  ecx: the handler
