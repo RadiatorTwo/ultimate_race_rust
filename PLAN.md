@@ -18,7 +18,9 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 - [x] the menu answers to the mouse: `--input="35000:click@160,144 44000:click@694,550"`
   leads from the main menu (time trial) through "Choose a track" (training track) into a race
   (the main menu shows at about 33 s; a click at 33000 sometimes comes too early)
-- [ ] keys in the menus
+- [x] keys in the menus: the game has none (arrows, Tab, Enter change nothing in the main
+  menu); its menus are mouse only. A pad in the menus needs `Game::menu` (item positions per
+  screen, `menupad`): with the gamepad (section 4).
 
 ## 3. Playing
 
@@ -50,7 +52,7 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 
 ## Next session
 
-1. Keys in the menus; the whole race (laps, finish, results screen, back to the menu).
+1. The whole race (laps, finish, results screen, back to the menu).
 2. Check the menus' look against the original (colours: 24-bit pictures converted by the
    game to 555).
 3. The game's other Glide calls by GetProcAddress are all there now (checked against the
