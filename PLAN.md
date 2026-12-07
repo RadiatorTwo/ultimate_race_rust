@@ -1,7 +1,7 @@
 # PLAN — Ultim@te Race Pro
 
 The way through: recomp_kit's docs/GUIDE.md. Tick off what is done, note what was learned.
-Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06.
+Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as its 850a1de (2026-12-07; this port's framework changes are in it).
 
 ## 1. Start
 
@@ -45,8 +45,8 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06.
    game to 555).
 3. The game's other Glide calls by GetProcAddress are all there now (checked against the
    EXE's strings); grHints, grTexDetailControl, grTexLodBiasValue do nothing.
-4. Framework changes to bring into recomp_kit (ask first): see Learned, each marked "kit".
-5. No git commit yet (the repository is initialised, nothing committed).
+4. Done 2026-12-07: the changes marked "kit" are in recomp_kit 850a1de (its own fix for held screenshots replaced ours).
+5. Repository: github.com/RadiatorTwo/ultimate_race_rust (main).
 
 ## Learned
 
