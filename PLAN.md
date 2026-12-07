@@ -15,15 +15,26 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 
 - [x] the game opens its window
 - [x] Kalisto logo, "Please wait", the main menu show (`--shot`)
-- [x] the menu answers to the mouse: `--input="33000:click@160,144 42000:click@694,550"`
+- [x] the menu answers to the mouse: `--input="35000:click@160,144 44000:click@694,550"`
   leads from the main menu (time trial) through "Choose a track" (training track) into a race
+  (the main menu shows at about 33 s; a click at 33000 sometimes comes too early)
 - [ ] keys in the menus
 
 ## 3. Playing
 
 - [x] the first race starts and is drawn (Glide): track, car, start gate, sky, the overlay
   "Choose your transmission and accelerate"
-- [ ] choose the transmission and drive (Up alone did nothing: find the keys)
+- [x] choose the transmission and drive: Left/Right choose automatic/manual on the overlay,
+  accelerating starts the race. The game has three control modes ("Choose command", the
+  steering wheel in the main menu, `click@487,394`): joystick, keyboard (Up accelerates),
+  keyboard + joystick (Shift accelerates, the rest as keyboard). Its default is the third
+  (0x43bc32 writes 2 to GeneralParameters + 0x1e, whatever joystick is there): so Up does
+  nothing until keyboard is chosen. Q/W gear up/down, Ctrl handbrake, Enter view.
+  Checked: automatic to 4th gear at 142 km/h, steering, manual N-1-2-3-4-3.
+- [x] the picture while driving: textures, fog, sky, the HUD (gear, speed, lap time, map,
+  fps) look right. The car's shadow is the ground's polygons under the car drawn darker
+  (vertex colours ~88 instead of ~200, from the game): its hard edges follow the ground's
+  triangles, not a Glide fault.
 - [ ] sound (the menu's music plays as a WAV from DATA.BIN; CD audio track 2 is asked for
   in the race), videos
 - [ ] saving and loading (highscores, options)
@@ -39,8 +50,7 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 
 ## Next session
 
-1. In the race: choose the transmission (the two pictures: click? Left/Right?), accelerate,
-   check the picture while driving (textures, fog, depth, the HUD).
+1. Keys in the menus; the whole race (laps, finish, results screen, back to the menu).
 2. Check the menus' look against the original (colours: 24-bit pictures converted by the
    game to 555).
 3. The game's other Glide calls by GetProcAddress are all there now (checked against the
