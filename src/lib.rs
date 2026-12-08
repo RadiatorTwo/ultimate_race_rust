@@ -78,6 +78,7 @@ impl Game for MyGame {
                 options::window_size(),
                 options::anti_aliasing(),
                 options::textures(),
+                renderer(),
                 options::frame_rate_display(),
             ],
         }]
@@ -86,6 +87,44 @@ impl Game for MyGame {
     fn on_start(&self) {
         recomp::image::set_symbols(include_str!("../data/symbols.txt"));
     }
+}
+
+/// The game's settings in the registry (its own form; written when it leaves its menus).
+const GENERAL_PARAMETERS: &str = "GeneralParameters";
+/// Where the 3D accelerator is in them (a dword): 0 PC (software), 1 D3D, 2 3DFX, 3 PVR, 4 ARC1
+/// (0x43c530 reads it, the Detail Settings screen writes it).
+const ACCELERATOR_AT: usize = 0xe6;
+/// The accelerators offered: the game's number and its name. D3D (execute buffers) and ARC1
+/// are not done by the port.
+const ACCELERATORS: [(u32, &str); 3] = [(2, "3dfx Voodoo"), (3, "PowerVR"), (0, "Software")];
+
+/// The 3D accelerator the races are drawn with, in the launcher: the game's own setting (its
+/// Detail Settings screen, "3D Accelerator", changes it in the game, and keeps it in memory: so
+/// not in the port's menu, where the game would save its value over ours). Before the game's
+/// first start there is no setting yet: the game then finds the board itself (3dfx).
+fn renderer() -> win32::platform::options::Row {
+    use win32::platform::advapi32;
+    win32::platform::options::Row::choice(
+        "3D accelerator",
+        "What the races are drawn with (the game's Detail Settings too)",
+        || {
+            let cur = advapi32::value("", GENERAL_PARAMETERS)
+                .and_then(|(_, d)| d.get(ACCELERATOR_AT..ACCELERATOR_AT + 4).map(|b| b[0]))
+                .and_then(|v| ACCELERATORS.iter().position(|a| a.0 == v as u32))
+                .unwrap_or(0);
+            (ACCELERATORS.iter().map(|a| a.1.to_string()).collect(), cur)
+        },
+        |k| {
+            let Some((ty, mut d)) = advapi32::value("", GENERAL_PARAMETERS) else {
+                return;
+            };
+            if let Some(b) = d.get_mut(ACCELERATOR_AT..ACCELERATOR_AT + 4) {
+                b.copy_from_slice(&ACCELERATORS[k].0.to_le_bytes());
+                advapi32::set_value("", GENERAL_PARAMETERS, ty, &d);
+            }
+        },
+    )
+    .launcher_only()
 }
 
 /// The game, for the program (main.rs) and the launcher (launcher/).

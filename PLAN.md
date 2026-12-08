@@ -50,9 +50,22 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
   metal frames, salmon outlined text, red chrome title, amber Play with a chequered flag, its
   own icon; all drawn in code. Tabs Game, Display (`Game::options`: fullscreen, resolution,
   anti-aliasing, textures, frame rate display; also F10 in the game), Saves.
-- [ ] renderer choice in the launcher (Glide / PowerVR SGL / ...): the game has 3DFX (Glide),
-  PVR (SGL.DLL, `sgl_*`/`sgltri_*`), D3D (execute buffers), PC software (RGB 555/565) and an
-  unknown "ARC1"; switches `-NO3DFX`, `-NOPVR`, `-D3D`. SGL emulation goes into recomp_kit.
+- [x] PowerVR renderer (2026-12-08): SGL.DLL is ours (`crates/win32/src/platform/sgl.rs`), drawn
+  through our Glide; glide2x.dll and sgl.dll are both there (a PC with both boards), and the
+  game's own Detail Settings screen chooses ("3D Accelerator" box, GeneralParameters + 0xe6:
+  0 PC, 1 D3D, 2 3DFX, 3 PVR, 4 ARC1). The launcher's Display tab has the same choice
+  ("3D accelerator": 3dfx Voodoo, PowerVR, Software), written into that value
+  (`renderer()` in src/lib.rs, `tests/renderer.rs`); launcher only (kit: `Row::launcher_only`),
+  as the running game keeps the value in memory and saves it over ours. Before the game's first
+  start there is no value: the game finds the board itself (3dfx). Checked:
+  640x480 and 800x600, textures (the game's own preprocessed maps from disk: 16-bit, twiddled),
+  HUD, skid marks, translucency, the transmission overlay, Escape + F1 back to the track screen
+  and a second race. D3D (execute buffers) and ARC1 are not done.
+- [ ] PowerVR: the board's global fog (context bFogOn, density 6 in this game) is not drawn,
+  only the vertex fog (specular alpha). Its formula is in the chip (fog register + 128-entry
+  table of 2^(-i/128)), not in the published SGL sources: the depth's scale is unknown. It
+  matters little here: the game's fog colour is its dark blue sky colour and the vertex fog
+  covers the opaque scene; the far translucent trees are not fogged.
 - [ ] gamepad
 - [ ] release (tag `v*`)
 
@@ -67,6 +80,13 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 5. Repository: github.com/RadiatorTwo/ultimate_race_rust (main).
 
 ## Learned
+
+- kit: PowerVR SGL (`sgl.rs`): declarations from Imagination's MIT-licensed PowerVR-Series1
+  sources (github.com/powervr-graphics/PowerVR-Series1, Source/sgl.h 1.33, txmops.c for the
+  preprocessed texture format). The SGL functions call our Glide's own functions with their
+  arguments on the guest stack (`glide::function`); textures go to Glide as ARGB_8888 (0x12,
+  added to `glide.rs`). kit: `options::Row::launcher_only` (a row the F10 menu leaves out).
+  Neither is in recomp_kit yet.
 
 - kit: the 16-bit `pusha`/`popa` (0x66 prefix) were unsupported; added to `lift.rs` with a
   test.

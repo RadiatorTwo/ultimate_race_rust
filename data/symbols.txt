@@ -3,3 +3,14 @@
 # 0x401000 entry_example  the program's entry
 0x494040 error_handler  the game's error handler: ecx the message, edx its code (1..0x31); a message box for some codes
 0x4c8930 set_error_handler  ecx: the handler
+0x43c530 video_mode_command  builds "VIDEOMODE w h depth renderer" from GeneralParameters; +0xe6 the 3D accelerator: 0 PC, 1 D3D, 2 3DFX, 3 PVR, 4 ARC1
+0x433270 detail_settings_read  the Detail Settings screen's controls into GeneralParameters (+0xe6 from its "3D Accelerator" box, 0x43d4b0)
+0x477ec0 pvr_init  PowerVR: sgl_get_versions, sgl_get_free_texture_mem, sgl_use_address_mode(0x4782d0, 0x813960), the renderer's function table
+0x4782d0 pvr_address_callback  sgl_use_address_mode's callback: locks the game's DirectDraw surface for the board's picture (address, stride, bits)
+0x478190 pvr_open  sgl_create_screen_device(0, w, h, 16-bit, no double buffer); its name in 0x533054
+0x478410 pvr_draw_scene  the frame: sgltri_startofframe, sgltri_triangles in batches by state (context 0x7d38c0), the background quad, sgltri_render
+0x478dc0 pvr_upload_textures  sgl_create_texture of the textures' preprocessed maps; when it fails one is deleted (0x478f50) or the map's size made smaller (id[3] - 1)
+0x479210 pvr_preprocess  a bitmap as an IMAP, sgl_preprocess_texture (type 1 or 3), the result copied (sgl_texture_size) and sgl_free_pixels
+0x479700 sgl_thunks  0x479700 ... 0x4798a0: jumps through the SGL.DLL functions taken by 0x4798c0 (pointers 0x7d3668 ... 0x7d36a0)
+0x4798c0 pvr_load_dll  LoadLibraryA("SGL.DLL"), GetProcAddress of its 15 functions
+0x7d38c0 pvr_context  the SGLCONTEXT (144 bytes, SGL header 1.33): flags 0x89c03 (Gouraud, texture, mipmap offset, D3D faces, vertex fog, bilinear), 0x81e03 translucent by vertex alpha
