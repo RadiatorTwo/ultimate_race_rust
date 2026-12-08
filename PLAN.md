@@ -46,7 +46,13 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 
 - [ ] setup from the CD or a CD image (`required`, `video_marker`)
 - [ ] high resolution, widescreen, settings
-- [ ] launcher in the game's look (`launcher/src/look.rs`)
+- [x] launcher in the game's look (`launcher/src/look.rs`): rust-brown brushed ground, teal
+  metal frames, salmon outlined text, red chrome title, amber Play with a chequered flag, its
+  own icon; all drawn in code. Tabs Game, Display (`Game::options`: fullscreen, resolution,
+  anti-aliasing, textures, frame rate display; also F10 in the game), Saves.
+- [ ] renderer choice in the launcher (Glide / PowerVR SGL / ...): the game has 3DFX (Glide),
+  PVR (SGL.DLL, `sgl_*`/`sgltri_*`), D3D (execute buffers), PC software (RGB 555/565) and an
+  unknown "ARC1"; switches `-NO3DFX`, `-NOPVR`, `-D3D`. SGL emulation goes into recomp_kit.
 - [ ] gamepad
 - [ ] release (tag `v*`)
 

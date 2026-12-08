@@ -68,6 +68,21 @@ impl Game for MyGame {
         hooks::all()
     }
 
+    fn options(&self) -> Vec<win32::platform::options::Page> {
+        use win32::platform::options;
+        // the port's settings menu (F10) and the launcher's tabs
+        vec![options::Page {
+            title: "Display",
+            rows: vec![
+                options::fullscreen(),
+                options::window_size(),
+                options::anti_aliasing(),
+                options::textures(),
+                options::frame_rate_display(),
+            ],
+        }]
+    }
+
     fn on_start(&self) {
         recomp::image::set_symbols(include_str!("../data/symbols.txt"));
     }

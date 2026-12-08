@@ -13,7 +13,6 @@ mod look;
 fn main() -> launcher::eframe::Result {
     let mut l = launcher::Launcher::new(&ultimate_race_rust::GAME, look::GameLook, "ultimate_race_rust");
     l.version = env!("CARGO_PKG_VERSION");
-    // l.icon = Some(launcher::egui::IconData { rgba, width, height });
-    // l.tabs: the game's own tools, after the launcher's tabs
+    l.icon = Some(look::icon());
     launcher::run(l)
 }
