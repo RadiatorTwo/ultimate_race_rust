@@ -30,8 +30,21 @@ static ID: Identity = Identity {
     // the key is plain text in the EXE (0x541e38 in the file)
     registry_key: r"HKEY_LOCAL_MACHINE\Software\Microprose\Ultim@te Race Pro",
     registry_seed: &[],
-    // files and folders next to the EXE without which the game cannot start
-    required: &[],
+    // files and folders next to the EXE without which the game cannot start: the CD's game
+    // folder (all but its uninstaller), copied from the image
+    required: &[
+        "BIN",
+        "BNK",
+        "Bmps",
+        "CSIPS.TBS",
+        "DEC",
+        "EReg",
+        "LOBBYSETUP.DLL",
+        "MPLAYER",
+        "REPLAY",
+        "TSD32.DLL",
+        "inter",
+    ],
     // other files kept in the game folder (saves, the game's own settings)
     game_files: &[],
     // a file in the CD's video folder, if the game has videos there
@@ -93,36 +106,63 @@ impl Game for MyGame {
 const GENERAL_PARAMETERS: &str = "GeneralParameters";
 /// Where the 3D accelerator is in them (a dword): 0 PC (software), 1 D3D, 2 3DFX, 3 PVR, 4 ARC1
 /// (0x43c530 reads it, the Detail Settings screen writes it).
-const ACCELERATOR_AT: usize = 0xe6;
+pub const ACCELERATOR_AT: u32 = 0xe6;
 /// The accelerators offered: the game's number and its name. D3D (execute buffers) and ARC1
 /// are not done by the port.
 const ACCELERATORS: [(u32, &str); 3] = [(2, "3dfx Voodoo"), (3, "PowerVR"), (0, "Software")];
 
+/// The launcher's choice before the game has its own settings (the game's first start): a
+/// REG_DWORD of the game's number, given to the game when it first reads its accelerator
+/// (`hooks::video_mode`); then 0xffffffff.
+pub const ACCELERATOR_CHOSEN: &str = "Accelerator";
+pub const NONE_CHOSEN: u32 = 0xffff_ffff;
+
+/// The accelerator chosen in the launcher and not yet given to the game.
+pub fn accelerator_chosen() -> Option<u32> {
+    win32::platform::advapi32::value("", ACCELERATOR_CHOSEN)
+        .and_then(|(_, d)| Some(u32::from_le_bytes(d.get(..4)?.try_into().ok()?)))
+        .filter(|v| ACCELERATORS.iter().any(|a| a.0 == *v))
+}
+
+/// The accelerator given to the game (`hooks::video_mode`).
+pub fn accelerator_given() {
+    win32::platform::advapi32::set_value("", ACCELERATOR_CHOSEN, 4, &NONE_CHOSEN.to_le_bytes());
+}
+
+/// Accelerator `v` into the game's settings in the registry; without them yet (before the
+/// game's first start) it waits in `ACCELERATOR_CHOSEN`.
+pub fn choose_accelerator(v: u32) {
+    use win32::platform::advapi32;
+    let at = ACCELERATOR_AT as usize;
+    match advapi32::value("", GENERAL_PARAMETERS) {
+        Some((ty, mut d)) if d.len() >= at + 4 => {
+            d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            advapi32::set_value("", GENERAL_PARAMETERS, ty, &d);
+            accelerator_given();
+        }
+        _ => advapi32::set_value("", ACCELERATOR_CHOSEN, 4, &v.to_le_bytes()),
+    }
+}
+
 /// The 3D accelerator the races are drawn with, in the launcher: the game's own setting (its
 /// Detail Settings screen, "3D Accelerator", changes it in the game, and keeps it in memory: so
 /// not in the port's menu, where the game would save its value over ours). Before the game's
-/// first start there is no setting yet: the game then finds the board itself (3dfx).
+/// first start it has no settings yet: the choice waits in `ACCELERATOR_CHOSEN`.
 fn renderer() -> win32::platform::options::Row {
     use win32::platform::advapi32;
     win32::platform::options::Row::choice(
         "3D accelerator",
         "What the races are drawn with (the game's Detail Settings too)",
         || {
-            let cur = advapi32::value("", GENERAL_PARAMETERS)
-                .and_then(|(_, d)| d.get(ACCELERATOR_AT..ACCELERATOR_AT + 4).map(|b| b[0]))
-                .and_then(|v| ACCELERATORS.iter().position(|a| a.0 == v as u32))
+            let game = advapi32::value("", GENERAL_PARAMETERS)
+                .and_then(|(_, d)| d.get(ACCELERATOR_AT as usize..ACCELERATOR_AT as usize + 4).map(|b| b[0] as u32));
+            let cur = game
+                .or_else(accelerator_chosen)
+                .and_then(|v| ACCELERATORS.iter().position(|a| a.0 == v))
                 .unwrap_or(0);
             (ACCELERATORS.iter().map(|a| a.1.to_string()).collect(), cur)
         },
-        |k| {
-            let Some((ty, mut d)) = advapi32::value("", GENERAL_PARAMETERS) else {
-                return;
-            };
-            if let Some(b) = d.get_mut(ACCELERATOR_AT..ACCELERATOR_AT + 4) {
-                b.copy_from_slice(&ACCELERATORS[k].0.to_le_bytes());
-                advapi32::set_value("", GENERAL_PARAMETERS, ty, &d);
-            }
-        },
+        |k| choose_accelerator(ACCELERATORS[k].0),
     )
     .launcher_only()
 }

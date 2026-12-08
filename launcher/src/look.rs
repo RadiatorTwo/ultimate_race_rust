@@ -321,6 +321,11 @@ impl Look for GameLook {
     fn error_colour(&self) -> Color32 {
         Color32::from_rgb(255, 96, 80)
     }
+
+    /// Right of the metal curve's corner at the lower left (`background`).
+    fn status_inset(&self) -> f32 {
+        48.0
+    }
 }
 
 fn alpha(c: Color32, a: u8) -> Color32 {

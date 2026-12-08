@@ -14,9 +14,13 @@ use recomp::ver::Us;
 /// The game's error handler (registered at 0x494023): ecx the message, edx its code.
 const ERROR_HANDLER: Us = Us(0x494040);
 
+/// Builds the race's VIDEOMODE command from the game's settings (ecx; + 0xe6 the 3D
+/// accelerator).
+const VIDEO_MODE: Us = Us(0x43c530);
+
 /// Every hook: (address in the version that runs, function).
 pub fn all() -> Vec<(u32, Hook)> {
-    let table: &[(Us, Hook)] = &[(ERROR_HANDLER, error_handler)];
+    let table: &[(Us, Hook)] = &[(ERROR_HANDLER, error_handler), (VIDEO_MODE, video_mode)];
     table.iter().map(|&(a, h)| (a.at(), h)).collect()
 }
 
@@ -28,4 +32,16 @@ fn error_handler(c: &mut Cpu) {
         win32::platform::cstr(c.r[ECX])
     );
     call_original(c, ERROR_HANDLER.at());
+}
+
+/// The accelerator the launcher chose before the game had settings of its own: into the
+/// settings in memory, and into the saved ones (the game saved its first ones at its start,
+/// with the board it found), then the game's own function.
+fn video_mode(c: &mut Cpu) {
+    if let Some(v) = crate::accelerator_chosen() {
+        win32::platform::mem().wr32(c.r[ECX] + crate::ACCELERATOR_AT, v);
+        crate::choose_accelerator(v);
+        eprintln!("3D accelerator {v} from the launcher");
+    }
+    call_original(c, VIDEO_MODE.at());
 }

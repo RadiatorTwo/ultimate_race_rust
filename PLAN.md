@@ -57,7 +57,10 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
   ("3D accelerator": 3dfx Voodoo, PowerVR, Software), written into that value
   (`renderer()` in src/lib.rs, `tests/renderer.rs`); launcher only (kit: `Row::launcher_only`),
   as the running game keeps the value in memory and saves it over ours. Before the game's first
-  start there is no value: the game finds the board itself (3dfx). Checked:
+  start there is no value: the choice waits in the port's value "Accelerator" and goes into the
+game's settings when the game first builds its video mode (hook on 0x43c530, `hooks.rs`
+`video_mode`; the game saved its first settings with the board it found, so they are changed
+too). Checked: first start with PowerVR chosen, and the start after it, both PowerVR. Checked:
   640x480 and 800x600, textures (the game's own preprocessed maps from disk: 16-bit, twiddled),
   HUD, skid marks, translucency, the transmission overlay, Escape + F1 back to the track screen
   and a second race. D3D (execute buffers) and ARC1 are not done.
