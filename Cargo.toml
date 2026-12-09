@@ -41,6 +41,11 @@ gilrs-core = { path = "crates/gilrs-core" }
 # test-only debug commands, never in a release: cargo build --release --features cheats
 cheats = []
 
+[profile.release]
+# memory accesses (`mem().rd32`) and addresses (`Us::at`) across crates inlined (recomp_kit
+# GUIDE 8a point 3); releases (CI) build with "fat" and one codegen unit
+lto = "thin"
+
 [profile.dev]
 opt-level = 1
 

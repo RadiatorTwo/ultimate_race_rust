@@ -69,6 +69,25 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   table of 2^(-i/128)), not in the published SGL sources: the depth's scale is unknown. It
   matters little here: the game's fog colour is its dark blue sky colour and the vertex fog
   covers the opaque scene; the far translucent trees are not fogged.
+- [x] speed (GUIDE 8a, 2026-12-09), training track, 1280x960, 8x MSAA: PowerVR ~190 fps ->
+  ~660-720, 3dfx ~450 -> ~630-760 (`--sample`, no waits left). (1) The game runs under the x87
+  control word 0xe3f all the time (53 bits, truncating): every operation went to
+  `rt_fpu_round` (~10 million calls a second, 45 % of the game thread). Now inline
+  (`chop53` in lift/x87.rs: the double nearest the result, one step toward zero by the sign
+  of its error; stores to floats round by the rounding control alone), test `x87_chop53`.
+  (2) Glide: the game switches between opaque and translucent ~200 times a picture; each
+  switch ended the batch, and SwapBuffers then waited ~1.3 ms for the driver. A change of the
+  blending alone now starts a part of the batch (`parts` in glide.rs: one upload, the rest of
+  the state set once): swap ~40 us. Picture checked unchanged against the build before (same
+  game folder: same bytes but for 6 off by one, as between two runs of one build). (3) LTO
+  thin in the release profile; the sampler's CONTEXT 16-byte aligned (under LTO
+  GetThreadContext failed with ERROR_NOACCESS).
+  Left: the game's own code (by instruction flat; its Glide scene function 0x475bb0 ~20 %,
+  PowerVR 0x478410 ~13 %). More only by rebuilding those functions in Rust (GUIDE 8a point 4).
+- [ ] Glide shader (kit): `main` declares `float cover`, which hides the uniform `cover`; the
+  coverage mask (`cover_mask`, for `fill_holes`) is written from the texture's coverage, not
+  from the blending as `flush` meant it. Found 2026-12-09, not changed (this port does not call
+  `fill_holes`: its picture does not depend on it).
 - [ ] gamepad
 - [ ] release (tag `v*`)
 
