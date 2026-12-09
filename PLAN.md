@@ -64,11 +64,20 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   640x480 and 800x600, textures (the game's own preprocessed maps from disk: 16-bit, twiddled),
   HUD, skid marks, translucency, the transmission overlay, Escape + F1 back to the track screen
   and a second race. D3D (execute buffers) and ARC1 are not done.
-- [ ] PowerVR: the board's global fog (context bFogOn, density 6 in this game) is not drawn,
-  only the vertex fog (specular alpha). Its formula is in the chip (fog register + 128-entry
-  table of 2^(-i/128)), not in the published SGL sources: the depth's scale is unknown. It
-  matters little here: the game's fog colour is its dark blue sky colour and the vertex fog
-  covers the opaque scene; the far translucent trees are not fogged.
+- [x] PowerVR renderer of its own (2026-12-09): `pvr.rs` draws SGL straight on OpenGL by the
+  board's rules, no Glide in between (the first one went through `glide.rs` and lost the
+  board's look: no global fog, no mipmap offset, wrong shading). The rules are from the
+  published driver and the hardware simulator (`Source/simulat3`): per-pixel hidden surfaces,
+  translucent passes (nearest surface of a pass only), smooth shading as one 5-bit hue times
+  an interpolated intensity, translucency per triangle (16 steps, texel + triangle), global
+  fog from the chip's depth (1/w * 0.01 * 2^31 >> density into 2^(-i/128)), vertex fog as a
+  plane of 16 steps, the board's 16-bit texels, mipmaps only where the map has them, the
+  level per pixel by area moved by n32MipmapOffset (this game -3: 1.5 levels sharper).
+  Checked: training track start and driving (fog, trees, skid marks, shadow, HUD).
+  Not the board's on purpose: the window's resolution, MSAA, 8-bit output (no 16-bit
+  dithering).
+- [ ] PowerVR: smooth highlights (SGLTT_HIGHLIGHT with Gouraud: the driver's FakeHighlight
+  plane) are drawn as the first corner's flat highlight. This game does not use highlights.
 - [x] speed (GUIDE 8a, 2026-12-09), training track, 1280x960, 8x MSAA: PowerVR ~190 fps ->
   ~660-720, 3dfx ~450 -> ~630-760 (`--sample`, no waits left). (1) The game runs under the x87
   control word 0xe3f all the time (53 bits, truncating): every operation went to
@@ -103,12 +112,13 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
 
 ## Learned
 
-- kit: PowerVR SGL (`sgl.rs`): declarations from Imagination's MIT-licensed PowerVR-Series1
-  sources (github.com/powervr-graphics/PowerVR-Series1, Source/sgl.h 1.33, txmops.c for the
-  preprocessed texture format). The SGL functions call our Glide's own functions with their
-  arguments on the guest stack (`glide::function`); textures go to Glide as ARGB_8888 (0x12,
-  added to `glide.rs`). kit: `options::Row::launcher_only` (a row the F10 menu leaves out).
-  Neither is in recomp_kit yet.
+- kit: PowerVR SGL (`sgl.rs`, the DLL) and its renderer (`pvr.rs`, OpenGL): declarations and
+  rules from Imagination's MIT-licensed PowerVR-Series1 sources
+  (github.com/powervr-graphics/PowerVR-Series1: Source/sgl.h 1.33, txmops.c for the texture
+  format, dshade.c/dprocess.h/dtex.c for shading, translucency and vertex fog, pkisp.c and
+  win32/dispml.asm for the depth, simulat3/hwsabren.c and texas.c for what the chip does with
+  them: fog, texel expansion, blending). kit: `options::Row::launcher_only` (a row the F10
+  menu leaves out). Neither is in recomp_kit yet.
 
 - kit: the 16-bit `pusha`/`popa` (0x66 prefix) were unsupported; added to `lift.rs` with a
   test.
