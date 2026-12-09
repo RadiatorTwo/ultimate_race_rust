@@ -590,6 +590,35 @@ fn face(sv: &[SglVertex], flags: u32, global: u32, out: &mut Vec<Vertex>) {
     }
 }
 
+/// Whether no two of a few triangles overlap on the screen (touching edges allowed): then
+/// each covers its pixels alone. Separating axes: the triangles' edge normals, measured from
+/// the edge's first end in doubles (exact for floats: a shared edge's ends both at 0).
+fn disjoint(tris: &[Vertex]) -> bool {
+    const MOST: usize = 8;
+    let n = tris.len() / 3;
+    if n > MOST {
+        return false;
+    }
+    let tri = |k: usize| [0, 1, 2].map(|j| (tris[3 * k + j].x as f64, tris[3 * k + j].y as f64));
+    let apart = |a: [(f64, f64); 3], b: [(f64, f64); 3]| {
+        [a, b].iter().any(|t| {
+            (0..3).any(|e| {
+                let (p, q) = (t[e], t[(e + 1) % 3]);
+                let axis = (q.1 - p.1, p.0 - q.0);
+                let span = |u: &[(f64, f64); 3]| {
+                    u.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| {
+                        let d = (v.0 - p.0) * axis.0 + (v.1 - p.1) * axis.1;
+                        (lo.min(d), hi.max(d))
+                    })
+                };
+                let ((a0, a1), (b0, b1)) = (span(&a), span(&b));
+                a1 <= b0 || b1 <= a0
+            })
+        })
+    };
+    (0..n).all(|i| (i + 1..n).all(|j| apart(tri(i), tri(j))))
+}
+
 /// The faces of a sgltri_triangles / sgltri_quads call (`corners` 3 or 4): one pass of the
 /// frame (one for each triangle with SGLTT_NEWPASSPERTRI when translucent).
 fn add_faces(c: &Cpu, corners: u32) {
@@ -619,13 +648,14 @@ fn add_faces(c: &Cpu, corners: u32) {
         face(&sv, flags, global, &mut tris);
     }
     let per_tri = look.translucent && flags & NEWPASSPERTRI != 0;
+    let simple = look.translucent && !per_tri && disjoint(&tris);
     with(|s| {
         let first = s.vertices.len();
         s.vertices.extend(tris);
         let end = s.vertices.len();
         if per_tri {
             for at in (first..end).step_by(3) {
-                s.draws.push(Draw { look, first: at, count: 3 });
+                s.draws.push(Draw { look, first: at, count: 3, simple: true });
             }
             return;
         }
@@ -634,7 +664,7 @@ fn add_faces(c: &Cpu, corners: u32) {
             Some(d) if !look.translucent && d.look == look && d.first + d.count == first => {
                 d.count += end - first;
             }
-            _ => s.draws.push(Draw { look, first, count: end - first }),
+            _ => s.draws.push(Draw { look, first, count: end - first, simple }),
         }
     });
 }
@@ -742,6 +772,31 @@ pub fn proc_address(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disjoint_triangles() {
+        let tris = |c: &[(f32, f32)]| -> Vec<Vertex> {
+            c.iter()
+                .map(|&(x, y)| Vertex {
+                    x,
+                    y,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        // a quad as two triangles (from the game's training track): the shared edge's ends
+        // project a rounding apart unless measured from the edge
+        let quad = [(0.0, 89.62), (87.03, 200.32), (87.28, 126.85)];
+        let other = [(0.0, 89.62), (87.28, 126.85), (0.0, 86.97)];
+        assert!(disjoint(&tris(&[quad, other].concat())));
+        // overlapping
+        let over = [(10.0, 100.0), (80.0, 150.0), (60.0, 110.0)];
+        assert!(!disjoint(&tris(&[quad, over].concat())));
+        // one triangle, and apart
+        assert!(disjoint(&tris(&quad)));
+        let far = [(300.0, 10.0), (310.0, 10.0), (300.0, 20.0)];
+        assert!(disjoint(&tris(&[quad, other, far].concat())));
+    }
 
     #[test]
     fn twiddled_order() {

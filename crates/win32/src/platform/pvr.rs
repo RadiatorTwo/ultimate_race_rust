@@ -10,8 +10,11 @@
 //! (or each triangle with SGLTT_NEWPASSPERTRI), drawn after the opaque ones in the order they
 //! came (or sorted with MINZ_SORT): in a pass a pixel takes only the pass's nearest surface in
 //! front of the opaque ones, blended over what is there. Here: the opaque triangles with the
-//! depth buffer; each pass first into a copy of the opaque depth (its box only), its nearest
-//! depth written, then its colour where the depth is that one, once a sample (stencil).
+//! depth buffer. A pass whose triangles do not overlap on the screen (nearly all: one face, or
+//! a quad as two triangles) is its own nearest surface wherever it is: drawn straight against
+//! the opaque depth, and passes alike in a row in one draw (GL blends in their order). Any
+//! other pass first into a copy of the opaque depth (its box only), its nearest depth
+//! written, then its colour where the depth is that one, once a sample (stencil).
 //!
 //! Shading (TSP, `texas.c`): smooth shading is one 5-bit hue for the triangle times an
 //! intensity interpolated over the screen (9 bits): the driver makes both from the corners'
@@ -86,10 +89,14 @@ pub struct Look {
 }
 
 /// A pass: a call's triangles (or one triangle's), `count` vertices from `first`.
+#[derive(Clone, Copy)]
 pub struct Draw {
     pub look: Look,
     pub first: usize,
     pub count: usize,
+    /// translucent, its triangles not overlapping on the screen: the pass's nearest surface
+    /// wherever it is (no hidden surfaces of its own to work out)
+    pub simple: bool,
 }
 
 /// A frame as `sgltri_render` hands it over.
@@ -140,6 +147,10 @@ struct Pvr {
     vbo: glow::Buffer,
     /// GL textures by name, and whether they have mipmaps
     textures: HashMap<i32, (glow::Texture, bool)>,
+    /// GL_MAX_SAMPLES
+    max_samples: Option<u32>,
+    /// the vertices uploaded (kept for the next frame)
+    vertices: Vec<Vertex>,
 }
 
 // GL names only; used with a context current on the calling thread
@@ -275,6 +286,8 @@ impl Pvr {
                 prog: compile(gl, VS, FS),
                 vbo: gl.create_buffer().expect("GL buffer"),
                 textures: HashMap::new(),
+                max_samples: None,
+                vertices: Vec::new(),
             }
         }
     }
@@ -284,7 +297,10 @@ impl Pvr {
     fn target(&mut self, gl: &glow::Context, rh: u32) {
         let h = rh.clamp(240, 4320);
         let size = ((h as f32 * 4.0 / 3.0).round() as u32, h);
-        let ms_max = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES).max(0) as u32 };
+        // asked once: a glGet waits for the driver's thread to finish what it was given
+        let ms_max = *self.max_samples.get_or_insert_with(|| unsafe {
+            gl.get_parameter_i32(glow::MAX_SAMPLES).max(0) as u32
+        });
         let samples = match super::glide::msaa().min(ms_max) {
             n if n < 2 => 0,
             n => n,
@@ -418,11 +434,37 @@ impl Pvr {
             gl.clear_stencil(0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
 
+            // the translucent passes in the order they are drawn
+            let mut passes: Vec<&Draw> = frame.draws.iter().filter(|d| d.look.translucent).collect();
+            if frame.sort {
+                // farthest first by the nearest point
+                let near = |d: &Draw| {
+                    frame.vertices[d.first..d.first + d.count]
+                        .iter()
+                        .fold(0f32, |a, v| a.max(v.inv_w))
+                };
+                passes.sort_by(|a, b| near(a).total_cmp(&near(b)));
+            }
+            // their vertices in that order after the frame's, and runs of passes alike that
+            // need no hidden surfaces of their own drawn as one
+            let mut vertices = std::mem::take(&mut self.vertices);
+            vertices.clear();
+            vertices.extend_from_slice(&frame.vertices);
+            let mut runs: Vec<Draw> = Vec::with_capacity(passes.len());
+            for d in passes {
+                let first = vertices.len();
+                vertices.extend_from_slice(&frame.vertices[d.first..d.first + d.count]);
+                match runs.last_mut() {
+                    Some(r) if r.simple && d.simple && r.look == d.look => r.count += d.count,
+                    _ => runs.push(Draw { first, ..*d }),
+                }
+            }
+
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             let bytes = std::slice::from_raw_parts(
-                frame.vertices.as_ptr() as *const u8,
-                frame.vertices.len() * STRIDE as usize,
+                vertices.as_ptr() as *const u8,
+                vertices.len() * STRIDE as usize,
             );
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.use_program(Some(prog));
@@ -438,33 +480,39 @@ impl Pvr {
             gl.cull_face(glow::BACK);
 
             // the opaque triangles: the nearest wins (a later one at the same depth too)
+            let mut last: Option<Look> = None;
             for d in frame.draws.iter().filter(|d| !d.look.translucent) {
-                self.set_look(gl, &d.look);
+                if last != Some(d.look) {
+                    self.set_look(gl, &d.look);
+                    last = Some(d.look);
+                }
                 gl.depth_func(if d.look.depth_test { glow::GEQUAL } else { glow::ALWAYS });
                 gl.depth_mask(d.look.depth_test);
                 gl.draw_arrays(glow::TRIANGLES, d.first as i32, d.count as i32);
             }
 
             // the translucent passes
-            let mut passes: Vec<&Draw> = frame.draws.iter().filter(|d| d.look.translucent).collect();
-            if frame.sort {
-                // farthest first by the nearest point
-                let near = |d: &Draw| {
-                    frame.vertices[d.first..d.first + d.count]
-                        .iter()
-                        .fold(0f32, |a, v| a.max(v.inv_w))
-                };
-                passes.sort_by(|a, b| near(a).total_cmp(&near(b)));
-            }
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            gl.enable(glow::SCISSOR_TEST);
-            gl.enable(glow::STENCIL_TEST);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(pass));
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(main));
-            for d in passes {
+            for d in &runs {
+                if last != Some(d.look) {
+                    self.set_look(gl, &d.look);
+                    last = Some(d.look);
+                }
+                if d.simple {
+                    // triangles that cover a pixel once each: each is its pass's nearest
+                    // surface, drawn in front of the opaque ones in the order they came
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(main));
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.disable(glow::STENCIL_TEST);
+                    gl.depth_mask(false);
+                    gl.depth_func(if d.look.depth_test { glow::GEQUAL } else { glow::ALWAYS });
+                    gl.draw_arrays(glow::TRIANGLES, d.first as i32, d.count as i32);
+                    continue;
+                }
                 // the pass's box in the target's pixels (GL's, from the bottom)
-                let vs = &frame.vertices[d.first..d.first + d.count];
+                let vs = &vertices[d.first..d.first + d.count];
                 let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for v in vs {
                     x0 = x0.min(v.x);
@@ -479,7 +527,9 @@ impl Pvr {
                 if bx1 <= bx0 || by1 <= by0 {
                     continue;
                 }
-                self.set_look(gl, &d.look);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(pass));
+                gl.enable(glow::SCISSOR_TEST);
+                gl.enable(glow::STENCIL_TEST);
                 gl.scissor(bx0, by0, bx1 - bx0, by1 - by0);
                 // the opaque depth (and a clear stencil) into the pass's copy
                 gl.blit_framebuffer(
@@ -529,6 +579,7 @@ impl Pvr {
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_vertex_array(None);
+            self.vertices = vertices;
         }
     }
 }

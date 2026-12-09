@@ -93,6 +93,19 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   GetThreadContext failed with ERROR_NOACCESS).
   Left: the game's own code (by instruction flat; its Glide scene function 0x475bb0 ~20 %,
   PowerVR 0x478410 ~13 %). More only by rebuilding those functions in Rust (GUIDE 8a point 4).
+- [x] speed of `pvr.rs` (2026-12-09), same measurement (1280x960, 4x MSAA): ~150-190 fps ->
+  ~750-830, no waits left (game thread 1.3 ms a frame, the game's own code). (1) `target()`
+  asked GL_MAX_SAMPLES every frame: a glGet waits for the driver's thread (~75 % of the game
+  thread); now asked once. (2) 250-430 translucent passes a frame, each a depth/stencil blit,
+  a depth pass and a colour pass: the present thread then waited on the GPU. All of them are
+  one triangle or a quad as two: triangles that do not overlap on the screen (`disjoint` in
+  sgl.rs, separating axes, test `disjoint_triangles`) are their pass's nearest surface
+  wherever they are, so drawn straight against the opaque depth, and passes alike in a row
+  as one draw (~15 a frame; GL blends in order). Other passes as before. (3) A look set only
+  when it changes. Picture: the standing start against the build before differs in 214 dark
+  pixels by 1 (car and shadow edges); the new path with a depth blit before each draw gives the
+  old bytes: the driver's depth compression decides ties of coplanar surfaces (shadow on the
+  road) a sample differently, not a change of the rules.
 - [ ] Glide shader (kit): `main` declares `float cover`, which hides the uniform `cover`; the
   coverage mask (`cover_mask`, for `fill_holes`) is written from the texture's coverage, not
   from the blending as `flush` meant it. Found 2026-12-09, not changed (this port does not call
