@@ -89,7 +89,7 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   from the blending as `flush` meant it. Found 2026-12-09, not changed (this port does not call
   `fill_holes`: its picture does not depend on it).
 - [ ] gamepad
-- [ ] release (tag `v*`)
+- [x] release (tag `v*`): v0.1.0 (2026-12-09), built by CI (Windows zip, Linux tar.gz)
 
 ## Next session
 
