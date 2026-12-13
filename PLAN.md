@@ -138,8 +138,8 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
 
 - kit: `--audio-out=file.wav` writes what the mixer gives out (16-bit stereo at the device's
   rate; the header is brought up to date every second, so a killed run leaves a whole file),
-  and the mixer's `Limiter` (CD music and DirectSound in one sum went over full scale). Not in
-  recomp_kit yet.
+  and the mixer's `Limiter` (CD music and DirectSound in one sum went over full scale). In
+  recomp_kit 9f9aeb5.
 - kit: PowerVR SGL (`sgl.rs`, the DLL) and its renderer (`pvr.rs`, OpenGL): declarations and
   rules from Imagination's MIT-licensed PowerVR-Series1 sources
   (github.com/powervr-graphics/PowerVR-Series1: Source/sgl.h 1.33, txmops.c for the texture
