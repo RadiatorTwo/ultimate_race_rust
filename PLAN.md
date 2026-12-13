@@ -37,8 +37,19 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
   fps) look right. The car's shadow is the ground's polygons under the car drawn darker
   (vertex colours ~88 instead of ~200, from the game): its hard edges follow the ground's
   triangles, not a Glide fault.
-- [ ] sound (the menu's music plays as a WAV from DATA.BIN; CD audio track 2 is asked for
-  in the race), videos
+- [x] sound (2026-12-13), checked with `--audio-out` (what is mixed, as a WAV): the intro's
+  music (`INTRO/URACETOTALE.WAV` from DATA.BIN, 22 kHz stereo), the menu's music
+  (`INTER/SONS/MENU1M.WAV`, a 4 s mono loop) and its clicks through DirectSound; in the race
+  the CD's track 2 (taken at setup into `game_files/Music/track02.ogg`, played by MCI from the
+  data track's end to track 2's end) with the engine and the other sounds. Fixed: the race
+  was cut off at full scale up to 3 ms at a time (crackling): the CD track itself reaches
+  full scale (80 009 samples), and the game's sounds came on top in one digital sum (a sound
+  card added them after its converters). Now a limiter after the mix (`Limiter` in dsound.rs,
+  2 ms lookahead, release 150 ms, test `limiter`): no sample at full scale left, peaks at 0.95;
+  below that nothing changes (the menu's music the same). The intro's WAV is clipped in the
+  original file already (6 749 samples). Not checked: the CD music's end (after 8 min the
+  game gets MCI_NOTIFY and plays again?).
+- [ ] videos
 - [ ] saving and loading (highscores, options)
 - [ ] the whole game played through
 
@@ -125,6 +136,10 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
 
 ## Learned
 
+- kit: `--audio-out=file.wav` writes what the mixer gives out (16-bit stereo at the device's
+  rate; the header is brought up to date every second, so a killed run leaves a whole file),
+  and the mixer's `Limiter` (CD music and DirectSound in one sum went over full scale). Not in
+  recomp_kit yet.
 - kit: PowerVR SGL (`sgl.rs`, the DLL) and its renderer (`pvr.rs`, OpenGL): declarations and
   rules from Imagination's MIT-licensed PowerVR-Series1 sources
   (github.com/powervr-graphics/PowerVR-Series1: Source/sgl.h 1.33, txmops.c for the texture

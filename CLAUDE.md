@@ -49,7 +49,7 @@ boundaries (`data/functions.json`) and our notes by address (`data/symbols.txt`)
   or `--name` alone for 1; no environment variable is read): `--trace-api` every import call,
   `--trace-msg` window messages, `--watch` where the game is every 2 s, `--shot=file.png`
   screenshots, `--input="5000:click@320,240 8000:Enter"` scripted input, `--record=file.txt`
-  records input, `--no-video`, `--window=1280x960`, `--count=file` calls per function. The
+  records input, `--audio-out=file.wav` writes the sound as it is played, `--no-video`, `--window=1280x960`, `--count=file` calls per function. The
   EXE's path, if given, is the first argument that is not an option.
 
 ## Known facts about the game
