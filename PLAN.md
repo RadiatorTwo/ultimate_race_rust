@@ -57,6 +57,16 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
 
 - [ ] setup from the CD or a CD image (`required`, `video_marker`)
 - [ ] high resolution, widescreen, settings
+- [x] widescreen (Hor+, 2026-12-14, `src/wide.rs`, F10 Display "Widescreen", on by default):
+  the race's view rectangle (0x4a05e0) 1 / k wider around the screen's middle (16:9: x -106
+  to 746), focal length (0x48ac10) and HUD scale (0x786460) from the game's own width, so
+  the height and sizes stay and the sides show more; the HUD's edge parts follow the
+  rectangle's edges. kit: Glide `set_columns` (the game never calls grClipWindow) and the
+  viewport reaching beside the screen's columns in `View::Hud` (GL cut everything outside
+  it; `left` uniform), PowerVR (`pvr.rs`) takes the game's aspect too. Checked: 16:9 window,
+  Glide, sides filled (seen by the user). Not checked yet: PowerVR, the other camera views,
+  changing the window size or the setting in a race, split screen / replays if the game
+  has them.
 - [x] launcher in the game's look (`launcher/src/look.rs`): rust-brown brushed ground, teal
   metal frames, salmon outlined text, red chrome title, amber Play with a chequered flag, its
   own icon; all drawn in code. Tabs Game, Display (`Game::options`: fullscreen, resolution,

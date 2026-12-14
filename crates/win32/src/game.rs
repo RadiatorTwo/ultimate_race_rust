@@ -282,7 +282,8 @@ pub enum After {
 /// What the game adds to the Glide renderer.
 pub trait GlideExt: Sync {
     /// The window's aspect for the next frame (None: Glide closes); returns the aspect drawn
-    /// (4/3 unless the game does widescreen).
+    /// (4/3 unless the game does widescreen). The PowerVR renderer (`pvr.rs`) asks it too,
+    /// before each frame (None: its device is deleted).
     fn aspect(&self, _window: Option<f32>) -> f32 {
         4.0 / 3.0
     }

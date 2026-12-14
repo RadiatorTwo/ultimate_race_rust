@@ -261,6 +261,9 @@ struct Glide {
     /// the rows (screen pixels from the top, from..to) the triangles that follow are cut to,
     /// besides the clip window (`set_rows`)
     rows: Option<(i32, i32)>,
+    /// the columns (screen pixels, from..to) a clip window over the screen's whole width
+    /// reaches (`set_columns`)
+    columns: Option<(i32, i32)>,
     /// the texture shown (drawn into through each thread's framebuffer, `Local`)
     color: glow::Texture,
     /// beside `color` (its second attachment, R8): where glowing effects were drawn, for
@@ -467,7 +470,10 @@ fn thread_id() -> u64 {
 }
 
 const VS: &str = r#"
+// the viewport's width and height in the vertices' units, and where their x = 0 is in it
+// (beside the screen's columns: `Glide::beside`)
 uniform vec2 space;
+uniform float left;
 layout(location = 0) in vec2 pos;
 layout(location = 1) in vec4 col;
 layout(location = 2) in vec3 tc;
@@ -491,7 +497,7 @@ void main() {
     stq = tc;
     depth = dz.xy;
     bias = dz.z;
-    gl_Position = vec4(pos.x / space.x * 2.0 - 1.0, 1.0 - pos.y / space.y * 2.0, 0.0, 1.0);
+    gl_Position = vec4((pos.x + left) / space.x * 2.0 - 1.0, 1.0 - pos.y / space.y * 2.0, 0.0, 1.0);
 }
 "#;
 
@@ -824,6 +830,7 @@ const VERTEX: usize = 24;
 /// The shaders' uniforms, looked up once.
 struct Uniforms {
     space: Option<glow::UniformLocation>,
+    left: Option<glow::UniformLocation>,
     tex: Option<glow::UniformLocation>,
     tex_a: Option<glow::UniformLocation>,
     tex_hd: Option<glow::UniformLocation>,
@@ -846,6 +853,7 @@ impl Uniforms {
         let u = |n: &str| unsafe { gl.get_uniform_location(prog, n) };
         Uniforms {
             space: u("space"),
+            left: u("left"),
             tex: u("tex"),
             tex_a: u("tex_a"),
             tex_hd: u("tex_hd"),
@@ -1289,6 +1297,7 @@ impl Glide {
                 view: View::Full,
                 hud: None,
                 rows: None,
+                columns: None,
                 color,
                 glow_mask,
                 ms_glow: None,
@@ -1578,7 +1587,12 @@ impl Glide {
     }
 
     /// A clip rectangle (x0 y0 x1 y1 in screen pixels) in the target's pixels (from the top).
-    fn clip_box(&self, c: [i32; 4]) -> [i32; 4] {
+    fn clip_box(&self, mut c: [i32; 4]) -> [i32; 4] {
+        if let Some((x0, x1)) = self.columns {
+            if c[0] <= 0 && c[2] >= self.res.0 as i32 {
+                (c[0], c[2]) = (x0.min(c[0]), x1.max(c[2]));
+            }
+        }
         let ([vx, vy, vw, vh], (cut0, cut1)) = self.view_rect();
         let th = self.target.1 as f32;
         let (sx, sy) = (vw / self.res.0 as f32, vh / self.res.1 as f32);
@@ -1593,14 +1607,34 @@ impl Glide {
     /// GL's viewport for the view, and a clip rectangle (x0 y0 x1 y1 in screen pixels) as
     /// its scissor box.
     fn scissor(&self, gl: &glow::Context, c: [i32; 4]) {
+        self.scissor_beside(gl, c, (0.0, 0.0));
+    }
+
+    /// The screen pixels beside the screen's columns (left, right) the triangles reach: the
+    /// columns set (`set_columns`) while the view is a 4:3 part (`View::Hud`), else none. GL
+    /// cuts everything outside the viewport, so the viewport goes this far beyond the view
+    /// (and the vertices are moved by the left one: the `left` uniform).
+    fn beside(&self) -> (f32, f32) {
+        match (self.view, self.columns) {
+            (View::Hud(_), Some((x0, x1))) => (
+                (-x0).max(0) as f32,
+                (x1 - self.res.0 as i32).max(0) as f32,
+            ),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// `scissor` with the viewport `(left, right)` screen pixels wider than the view.
+    fn scissor_beside(&self, gl: &glow::Context, c: [i32; 4], (left, right): (f32, f32)) {
         let ([vx, vy, vw, vh], _) = self.view_rect();
         let th = self.target.1 as f32;
         let [x0, y0, x1, y1] = self.clip_box(c);
+        let sx = vw / self.res.0 as f32;
         unsafe {
             gl.viewport(
-                vx.round() as i32,
+                (vx - left * sx).round() as i32,
                 (th - vy - vh).round() as i32,
-                vw.round() as i32,
+                (vw + (left + right) * sx).round() as i32,
                 vh.round() as i32,
             );
             gl.enable(glow::SCISSOR_TEST);
@@ -1813,7 +1847,8 @@ impl Glide {
                 clip[1] = clip[1].max(r0);
                 clip[3] = clip[3].min(r1);
             }
-            self.scissor(gl, clip);
+            let beside = self.beside();
+            self.scissor_beside(gl, clip, beside);
             gl.use_program(Some(self.prog));
             gl.bind_vertex_array(Some(vao));
             if self.per_buffer_blend {
@@ -1826,7 +1861,14 @@ impl Glide {
                 gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
             }
             let u = &self.uniforms;
-            gl.uniform_2_f32(u.space.as_ref(), self.space.0 as f32, self.space.1 as f32);
+            // the space's units per screen pixel, the viewport's width and left edge in them
+            let per = self.space.0 as f32 / self.res.0 as f32;
+            gl.uniform_2_f32(
+                u.space.as_ref(),
+                self.space.0 as f32 + (beside.0 + beside.1) * per,
+                self.space.1 as f32,
+            );
+            gl.uniform_1_f32(u.left.as_ref(), beside.0 * per);
             let filter = FILTER.load(Ordering::Relaxed);
             let mipmaps = filter != 0 && s.key & 0xff_ffff == 0;
             gl.uniform_1_i32(u.mipmaps.as_ref(), mipmaps as i32);
@@ -3355,6 +3397,19 @@ pub fn set_rows(rows: Option<(i32, i32)>) {
         if rows != g.rows {
             g.flush(gl);
             g.rows = rows;
+        }
+    });
+}
+
+/// The columns (screen pixels, from..to; None: the screen's) a clip window over the screen's
+/// whole width reaches, for a game that draws beside the screen's columns (widescreen:
+/// Ultim@te Race widens its view to x below 0 and past the screen's width, and never sets a
+/// clip window of its own: grSstWinOpen's, restored with grGlideSetState, cut that off).
+pub fn set_columns(columns: Option<(i32, i32)>) {
+    with(|g, gl| {
+        if columns != g.columns {
+            g.flush(gl);
+            g.columns = columns;
         }
     });
 }

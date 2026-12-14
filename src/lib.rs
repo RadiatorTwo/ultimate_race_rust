@@ -2,6 +2,7 @@
 //! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
 
 pub mod hooks;
+pub mod wide;
 
 use recomp::smc::SmcSpec;
 use recomp::ver::Version;
@@ -89,12 +90,17 @@ impl Game for MyGame {
             rows: vec![
                 options::fullscreen(),
                 options::window_size(),
+                wide::option(),
                 options::anti_aliasing(),
                 options::textures(),
                 renderer(),
                 options::frame_rate_display(),
             ],
         }]
+    }
+
+    fn glide(&self) -> Option<&'static dyn win32::GlideExt> {
+        Some(&wide::EXT)
     }
 
     fn on_start(&self) {

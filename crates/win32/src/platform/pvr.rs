@@ -36,6 +36,9 @@
 //!
 //! Not the board's: the picture is drawn at the window's resolution with the port's
 //! anti-aliasing, and kept at 8 bits a channel (the board wrote 16-bit pixels, dithered).
+//! Widescreen: the picture takes the aspect the game chooses (`GlideExt::aspect`), the
+//! device's screen in its middle; a game that widens its view draws beyond the screen's
+//! columns (x below 0 or past its width), and that lands at the sides.
 
 use super::gl::compile;
 use super::log;
@@ -159,7 +162,10 @@ unsafe impl Send for Pvr {}
 static PVR: Mutex<Option<Pvr>> = Mutex::new(None);
 
 const VS: &str = r#"
+// the picture's width and height in device pixels (wider than the device's screen in
+// widescreen) and where the device's x = 0 is in it
 uniform vec2 screen;
+uniform float left;
 layout(location = 0) in vec2 pos;
 layout(location = 1) in vec3 uvw;
 layout(location = 2) in float intensity;
@@ -182,7 +188,7 @@ void main() {
     v_trans = trans;
     v_shade = shade;
     v_high = high;
-    gl_Position = vec4(pos.x / screen.x * 2.0 - 1.0, 1.0 - pos.y / screen.y * 2.0, 0.0, 1.0);
+    gl_Position = vec4((pos.x + left) / screen.x * 2.0 - 1.0, 1.0 - pos.y / screen.y * 2.0, 0.0, 1.0);
 }
 "#;
 
@@ -292,11 +298,11 @@ impl Pvr {
         }
     }
 
-    /// The target at the render size's height `rh` (made anew when that or the
-    /// samples changed), and this thread's framebuffers for it.
-    fn target(&mut self, gl: &glow::Context, rh: u32) {
+    /// The target at the render size's height `rh` and the aspect `a` (made anew when those
+    /// or the samples changed), and this thread's framebuffers for it.
+    fn target(&mut self, gl: &glow::Context, rh: u32, a: f32) {
         let h = rh.clamp(240, 4320);
-        let size = ((h as f32 * 4.0 / 3.0).round() as u32, h);
+        let size = ((h as f32 * a).round() as u32, h);
         // asked once: a glGet waits for the driver's thread to finish what it was given
         let ms_max = *self.max_samples.get_or_insert_with(|| unsafe {
             gl.get_parameter_i32(glow::MAX_SAMPLES).max(0) as u32
@@ -412,12 +418,18 @@ impl Pvr {
         }
     }
 
-    fn render(&mut self, gl: &glow::Context, screen: (u32, u32), rh: u32, frame: &Frame) {
-        self.target(gl, rh);
+    /// The frame drawn into a target of aspect `a`: the device's screen in its middle, as
+    /// tall as the target; what lies beside the screen's columns (widescreen: the game's view
+    /// reaches beyond them) at the sides.
+    fn render(&mut self, gl: &glow::Context, screen: (u32, u32), rh: u32, a: f32, frame: &Frame) {
+        self.target(gl, rh, a);
         let t = self.target.as_ref().expect("target");
         let l = self.local.as_ref().expect("local");
         let (w, h) = (t.size.0 as i32, t.size.1 as i32);
-        let (sx, sy) = (t.size.0 as f32 / screen.0 as f32, t.size.1 as f32 / screen.1 as f32);
+        // the picture's width in device pixels, and the screen's x = 0 in it
+        let wide = screen.1 as f32 * t.size.0 as f32 / t.size.1 as f32;
+        let left = (wide - screen.0 as f32) / 2.0;
+        let (sx, sy) = (t.size.0 as f32 / wide, t.size.1 as f32 / screen.1 as f32);
         let (main, pass, vao, prog) = (l.main, l.pass, l.vao, self.prog);
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(main));
@@ -469,7 +481,8 @@ impl Pvr {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.use_program(Some(prog));
             let u = |name| super::gl::uniform(gl, prog, name);
-            gl.uniform_2_f32(u("screen").as_ref(), screen.0 as f32, screen.1 as f32);
+            gl.uniform_2_f32(u("screen").as_ref(), wide, screen.1 as f32);
+            gl.uniform_1_f32(u("left").as_ref(), left);
             gl.uniform_1_f32(u("depth_scale").as_ref(), DEPTH_SCALE);
             gl.uniform_1_f32(u("min_inv_z").as_ref(), MIN_INV_Z);
             gl.uniform_1_i32(u("tex").as_ref(), 0);
@@ -520,8 +533,8 @@ impl Pvr {
                     y0 = y0.min(v.y);
                     y1 = y1.max(v.y);
                 }
-                let bx0 = ((x0 * sx).floor() as i32 - 1).clamp(0, w);
-                let bx1 = ((x1 * sx).ceil() as i32 + 1).clamp(0, w);
+                let bx0 = (((x0 + left) * sx).floor() as i32 - 1).clamp(0, w);
+                let bx1 = (((x1 + left) * sx).ceil() as i32 + 1).clamp(0, w);
                 let by0 = (h - (y1 * sy).ceil() as i32 - 1).clamp(0, h);
                 let by1 = (h - (y0 * sy).floor() as i32 + 1).clamp(0, h);
                 if bx1 <= bx0 || by1 <= by0 {
@@ -721,6 +734,9 @@ pub fn open(w: u32, h: u32) {
 /// sgl_delete_device.
 pub fn close() {
     super::window::set_screen(None);
+    if let Some(x) = crate::game::game().glide() {
+        x.aspect(None);
+    }
 }
 
 /// A texture's texels (made or changed).
@@ -740,9 +756,13 @@ pub fn delete_texture(name: i32) {
 pub fn render(screen: (u32, u32), frame: &Frame) {
     super::sample::start();
     // the window's size before the context is taken (asking takes the window)
-    let (_, rh) = super::display::render_size();
+    let (rw, rh) = super::display::render_size();
+    // the game's choice (widescreen), as for Glide
+    let a = crate::game::game()
+        .glide()
+        .map_or(4.0 / 3.0, |x| x.aspect(Some(rw as f32 / rh.max(1) as f32)));
     let shown = with(|p, gl| {
-        p.render(gl, screen, rh, frame);
+        p.render(gl, screen, rh, a, frame);
         p.target.as_ref().map(|t| (t.color, t.size))
     })
     .flatten();
