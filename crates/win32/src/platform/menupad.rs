@@ -191,8 +191,9 @@ pub struct Step {
 }
 
 /// After the pads were read (main thread, every pump): the menu's input from them, and the
-/// focus frame drawn around the item chosen.
-pub fn step(input: &mut VecDeque<Input>) -> Step {
+/// focus frame drawn around the item chosen. `frame`: the size of the game's screen, whose
+/// pixels the menu's items are in.
+pub fn step(input: &mut VecDeque<Input>, frame: (u32, u32)) -> Step {
     let (pad, _) = super::dinput::menu_state(0);
     let (buttons, stick) = (pad.buttons(), [pad.stick[0], pad.stick[1]]);
     let mut s = STATE.lock().unwrap();
@@ -297,7 +298,7 @@ pub fn step(input: &mut VecDeque<Input>) -> Step {
         s.dir = None;
         s.came = None;
     }
-    let overlay = (s.drawn != s.focus).then(|| s.focus.map(frame_around));
+    let overlay = (s.drawn != s.focus).then(|| s.focus.map(|r| frame_around(in_overlay(r, frame))));
     s.drawn = s.focus;
     Step {
         start: pad.start(),
@@ -337,7 +338,16 @@ pub fn dialog_events() -> Vec<PadEvent> {
     DIALOG.lock().unwrap().drain(..).collect()
 }
 
-/// The focus frame around item r, as an overlay (ARGB, OV_W x OV_H).
+/// Item r (frame pixels of a `frame` wide and high screen) in the overlay's pixels: a game
+/// whose menus are not 640x480 (Ultim@te Race Pro: 800x600) has its items elsewhere there.
+fn in_overlay(r: Rect, frame: (u32, u32)) -> Rect {
+    let (w, h) = (frame.0.max(1) as i32, frame.1.max(1) as i32);
+    let (x0, y0) = (r.0 * OV_W / w, r.1 * OV_H / h);
+    let (x1, y1) = ((r.0 + r.2) * OV_W / w, (r.1 + r.3) * OV_H / h);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The focus frame around item r (overlay pixels), as an overlay (ARGB, OV_W x OV_H).
 fn frame_around(r: Rect) -> Vec<u32> {
     let mut px = vec![0u32; (OV_W * OV_H) as usize];
     // gold, 2 pixels wide, with a soft pixel either side
@@ -378,6 +388,15 @@ fn space(down: bool) -> Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_of_a_larger_screen_in_the_overlay() {
+        // 640x480 as it is
+        assert_eq!(in_overlay((100, 50, 200, 40), (640, 480)), (100, 50, 200, 40));
+        // 800x600: scaled by 0.8, the far edges too
+        assert_eq!(in_overlay((100, 50, 200, 40), (800, 600)), (80, 40, 160, 32));
+        assert_eq!(in_overlay((600, 500, 200, 100), (800, 600)), (480, 400, 160, 80));
+    }
 
     #[test]
     fn stick_hysteresis() {

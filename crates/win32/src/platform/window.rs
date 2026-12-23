@@ -219,7 +219,11 @@ pub fn pump(wait: Duration) {
             START.lock().unwrap().0 = down;
         }
         pad_keys(&mut h.app.input);
-        let step = super::menupad::step(&mut h.app.input);
+        // the game's screen (`frame_size`, which cannot ask the host from in here)
+        let frame = (*SCREEN.lock().unwrap())
+            .or(h.app.gl.as_ref().map(|g| (g.shown.1, g.shown.2)))
+            .unwrap_or((640, 480));
+        let step = super::menupad::step(&mut h.app.input, frame);
         // Start is the Escape key (pause), or what the game says (Enter in its menus); let go
         // as the key it went down as
         let mut start = START.lock().unwrap();

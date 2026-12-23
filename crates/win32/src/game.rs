@@ -238,7 +238,7 @@ pub struct Cheat {
 }
 
 /// The menu shown, for the gamepad: what the mouse can click and where the mouse is (frame
-/// pixels, 640x480).
+/// pixels, as the game's screen is: 640x480, 800x600...).
 pub struct Menu {
     pub items: Vec<(i32, i32, i32, i32)>,
     pub mouse: (i32, i32),

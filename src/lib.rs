@@ -2,6 +2,8 @@
 //! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
 
 pub mod hooks;
+pub mod menu;
+pub mod pad;
 pub mod wide;
 
 use recomp::smc::SmcSpec;
@@ -85,7 +87,7 @@ impl Game for MyGame {
     fn options(&self) -> Vec<win32::platform::options::Page> {
         use win32::platform::options;
         // the port's settings menu (F10) and the launcher's tabs
-        vec![options::Page {
+        let display = options::Page {
             title: "Display",
             rows: vec![
                 options::fullscreen(),
@@ -96,7 +98,12 @@ impl Game for MyGame {
                 renderer(),
                 options::frame_rate_display(),
             ],
-        }]
+        };
+        vec![display, pad::page()]
+    }
+
+    fn menu(&self) -> Option<win32::Menu> {
+        menu::shown()
     }
 
     fn glide(&self) -> Option<&'static dyn win32::GlideExt> {

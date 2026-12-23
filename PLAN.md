@@ -61,6 +61,7 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
     `registry_set_and_file`. Checked: value set by the game, process killed, value in the file.
     Loading checked: the saved best time (TRCK001, 1:48.77) is in the game's table after the
     start. Saving confirmed by the user in the game (2026-12-23).
+- [x] a whole race: laps, finish, results screen, back to the menu (played by the user, 2026-12-23)
 - [ ] the whole game played through
 
 ## 4. Port
@@ -141,12 +142,36 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   coverage mask (`cover_mask`, for `fill_holes`) is written from the texture's coverage, not
   from the blending as `flush` meant it. Found 2026-12-09, not changed (this port does not call
   `fill_holes`: its picture does not depend on it).
-- [ ] gamepad
+- [x] gamepad (2026-12-24). Race (`src/pad.rs`): the game asks for its 13 tasks each frame
+  through 0x4a1b00 (control per task in 0x8d52c0, from the chosen mode's table in
+  GeneralParameters + 0x116 / 0x14a / 0x17e); the hook adds the pad's answer as bound on the
+  F10 menu's Gamepad page (registry `Pad...`): left stick and D-pad steer, RT/LT gas and brake
+  (analog), RB/LB gears, A hand brake, Y view, X lights, Back pause; Track map and Display
+  unbound; the stick by the game's own joystick curve (0x537aa0), dead zone `PadDeadZone`.
+  A joystick control of the game's "joystick" mode gets no answer. Menus (`src/menu.rs`): the
+  screen's controls (list at screen + 0x360, read at 0x433ff0) are `Game::menu`, so the
+  kit's `menupad` moves the mouse from item to item and A clicks. kit: the focus frame was
+  drawn as if the game's screen were 640x480 (`menupad::in_overlay`, `step` gets the screen's
+  size; test). Checked by scripted pad: transmission choice, start, 116 km/h, steering,
+  manual 1-2-1, hand brake, view, pause, binding B to Accelerate in F10 and driving with it,
+  main menu to "Choose a track". Not checked: a real pad in the user's hands, Lights (nothing
+  seen by day), the other menu screens (sliders, name entry: a pad cannot type).
+  Stick far too sensitive (user, 2026-12-24): the game steers an analog control further than a
+  key at speed (0x459910: value * 1/3 / (speed / 69 + 1) against a key's 1 / ((speed - 8.33) *
+  0.4 + 1.6); only beyond half is it held to the key's lock), so half a stick at 130 km/h was
+  1.4 times a key's full lock. `pad::steer` makes the stick a part of the key's lock at the
+  car's speed; F10 "Stick steering" (Direct, Medium, Fine: an exponent on the game's curve,
+  Medium by default). Checked by scripted pad: 40% stick at 105 km/h changes lanes without
+  breaking away. Not yet felt by the user.
+- [ ] framework behind recomp_kit (50 commits, copied at 850a1de): the kit now has the pad's
+  dead zone row, wheels (`wheel.rs`), the game's own DirectInput force feedback on the pad's
+  motors (`force_feedback.rs`; this game makes effects: 0x4a0db0, 0x4a0fe0), `pads_as_one`.
+  Local changes clash in 8 files (advapi32, dsound, glide, options, run, setup, x87, launcher).
 - [x] release (tag `v*`): v0.1.0 (2026-12-09), built by CI (Windows zip, Linux tar.gz)
 
 ## Next session
 
-1. The whole race (laps, finish, results screen, back to the menu).
+1. Done 2026-12-23: the whole race (laps, finish, results screen, back to the menu).
 2. Check the menus' look against the original (colours: 24-bit pictures converted by the
    game to 555).
 3. The game's other Glide calls by GetProcAddress are all there now (checked against the

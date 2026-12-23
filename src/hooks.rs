@@ -20,13 +20,16 @@ const VIDEO_MODE: Us = Us(0x43c530);
 
 /// Every hook: (address in the version that runs, function).
 pub fn all() -> Vec<(u32, Hook)> {
-    use crate::wide;
+    use crate::{menu, pad, wide};
     let table: &[(Us, Hook)] = &[
         (ERROR_HANDLER, error_handler),
         (VIDEO_MODE, video_mode),
         (wide::VIEW_SIZE, wide::view_size),
         (wide::FOCAL, wide::focal),
         (wide::RACE_FRAME, wide::race_frame),
+        (pad::TASK_VALUE, pad::task_value),
+        (pad::STEER, pad::steer),
+        (menu::MENU_MOUSE, menu::menu_mouse),
     ];
     table.iter().map(|&(a, h)| (a.at(), h)).collect()
 }
