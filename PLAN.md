@@ -51,6 +51,16 @@ Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as i
   game gets MCI_NOTIFY and plays again?).
 - [ ] videos
 - [ ] saving and loading (highscores, options)
+  - [x] best times lost after a restart (2026-12-15): the game keeps its settings and best
+    times in the registry (HSZBuffer, written after each race by 0x4311f0, read at the start
+    by 0x4310f0); our RegSetValueExA changed only memory, registry.txt was written at
+    ExitProcess / TerminateProcess / RegFlushKey. A process that ended any other way (a fault,
+    killed, closed by the system) lost what the game had saved since its start. Now (kit) every
+    change goes to the disk at once, as on Windows (only a real change; written into
+    registry.txt.new and renamed, so a kill while writing leaves the last file whole), test
+    `registry_set_and_file`. Checked: value set by the game, process killed, value in the file.
+    Loading checked: the saved best time (TRCK001, 1:48.77) is in the game's table after the
+    start. Saving confirmed by the user in the game (2026-12-23).
 - [ ] the whole game played through
 
 ## 4. Port

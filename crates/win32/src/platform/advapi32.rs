@@ -10,7 +10,11 @@
 use super::{Import, arg, cstr, game_dir, log, mem, put_cstr};
 use recomp::rt::Cpu;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Mutex;
+
+/// The registry's file in the game folder.
+const FILE: &str = "registry.txt";
 
 const OK: u32 = 0;
 const NOT_FOUND: u32 = 2;
@@ -64,7 +68,11 @@ impl Registry {
         for (name, v) in crate::game::id().registry_seed {
             k.insert(name.to_string(), (REG_SZ, format!("{v}\0").into_bytes()));
         }
-        if let Ok(text) = std::fs::read_to_string(game_dir().join("registry.txt")) {
+        self.load_from(&game_dir());
+    }
+
+    fn load_from(&mut self, dir: &Path) {
+        if let Ok(text) = std::fs::read_to_string(dir.join(FILE)) {
             let mut cur = None;
             for line in text.lines().map(str::trim) {
                 if let Some(p) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
@@ -100,6 +108,20 @@ impl Registry {
     }
 
     fn save(&self) {
+        if let Err(e) = self.save_in(&game_dir()) {
+            log!("warn: cannot save {FILE}: {e}");
+        }
+    }
+
+    /// Written as a whole into a file of its own first, then put in place: a process killed
+    /// while writing leaves the last file whole.
+    fn save_in(&self, dir: &Path) -> std::io::Result<()> {
+        let tmp = dir.join(format!("{FILE}.new"));
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(&tmp, dir.join(FILE))
+    }
+
+    fn text(&self) -> String {
         let mut out = String::new();
         for (k, vals) in &self.keys {
             out += &format!("[{k}]\n");
@@ -129,9 +151,24 @@ impl Registry {
             }
             out += "\n";
         }
-        if let Err(e) = std::fs::write(game_dir().join("registry.txt"), out) {
-            log!("warn: cannot save registry.txt: {e}");
+        out
+    }
+
+    /// Set a value (the name as written first is kept); false when it had that type and data
+    /// already.
+    fn set(&mut self, path: &str, name: &str, t: u32, data: Vec<u8>) -> bool {
+        let key = self.key_mut(path);
+        let existing = key
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .cloned()
+            .unwrap_or_else(|| name.to_string());
+        let new = (t, data);
+        if key.get(&existing) == Some(&new) {
+            return false;
         }
+        key.insert(existing, new);
+        true
     }
 
     fn find(&self, path: &str) -> Option<&String> {
@@ -213,13 +250,7 @@ pub fn set_value(sub: &str, name: &str, t: u32, data: &[u8]) {
 /// registry file: what the game keeps under another key than the port's.
 pub fn set_value_at(path: &str, name: &str, t: u32, data: &[u8]) {
     let mut r = reg();
-    let key = r.key_mut(path);
-    let existing = key
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(name))
-        .cloned()
-        .unwrap_or_else(|| name.to_string());
-    key.insert(existing, (t, data.to_vec()));
+    r.set(path, name, t, data.to_vec());
     r.save();
 }
 
@@ -274,6 +305,9 @@ fn reg_create_key_ex(c: &mut Cpu) -> u32 {
         log!("reg: create {p}");
     }
     r.key_mut(&p);
+    if !existed {
+        r.save();
+    }
     let k = r.open_key(p);
     mem().wr32(out, k);
     if disp != 0 {
@@ -292,7 +326,11 @@ fn reg_create_key(c: &mut Cpu) -> u32 {
     if trace() {
         log!("reg: create {p}");
     }
+    let existed = r.exists(&p);
     r.key_mut(&p);
+    if !existed {
+        r.save();
+    }
     let k = r.open_key(p);
     mem().wr32(out, k);
     OK
@@ -325,6 +363,7 @@ fn reg_delete_key(c: &mut Cpu) -> u32 {
     for k in gone {
         r.keys.remove(&k);
     }
+    r.save();
     OK
 }
 
@@ -382,13 +421,11 @@ fn reg_set_value_ex(c: &mut Cpu) -> u32 {
     if trace() {
         log!("reg: set {p} {name} = {t} {d:?}");
     }
-    let key = r.key_mut(&p);
-    let existing = key
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(&name))
-        .cloned()
-        .unwrap_or(name);
-    key.insert(existing, (t, d));
+    // on the disk at once, as Windows keeps it: what the game saves (Ultim@te Race Pro: its
+    // best times after each race) stays when the process ends without ExitProcess
+    if r.set(&p, &name, t, d) {
+        r.save();
+    }
     OK
 }
 
@@ -416,3 +453,42 @@ pub const IMPORTS: &[Import] = &[
     ("RegFlushKey", 1, reg_flush_key),
     ("GetUserNameA", 2, get_user_name),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> Registry {
+        Registry {
+            loaded: true,
+            keys: BTreeMap::new(),
+            open: BTreeMap::new(),
+            next: 0x1000,
+        }
+    }
+
+    /// A value set is a change only when its type or data differ (the name's case as first
+    /// written stays), and the file read back holds every value as it was set.
+    #[test]
+    fn registry_set_and_file() {
+        let key = r"HKEY_LOCAL_MACHINE\Software\Test";
+        let mut r = empty();
+        let scores = vec![0x46, 0x31, 0x43, 0, 0, 0, 0x78, 0xda, 0x5c];
+        assert!(r.set(key, "HSZBuffer", 7, scores.clone()));
+        assert!(!r.set(key, "hszbuffer", 7, scores.clone()));
+        assert!(r.set(key, "HSZBUFFER", 3, scores.clone()));
+        assert!(r.set(key, "Count", REG_DWORD, 5u32.to_le_bytes().to_vec()));
+        assert!(r.set(key, "Name", REG_SZ, b"Player\0".to_vec()));
+
+        let dir = std::env::temp_dir().join(format!("advapi32_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        r.save_in(&dir).unwrap();
+        assert!(!dir.join(format!("{FILE}.new")).exists());
+        let mut back = empty();
+        back.load_from(&dir);
+        assert_eq!(back.keys, r.keys);
+        assert_eq!(back.keys[key]["HSZBuffer"], (3, scores));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

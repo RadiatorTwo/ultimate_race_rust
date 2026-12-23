@@ -14,3 +14,7 @@
 0x479700 sgl_thunks  0x479700 ... 0x4798a0: jumps through the SGL.DLL functions taken by 0x4798c0 (pointers 0x7d3668 ... 0x7d36a0)
 0x4798c0 pvr_load_dll  LoadLibraryA("SGL.DLL"), GetProcAddress of its 15 functions
 0x7d38c0 pvr_context  the SGLCONTEXT (144 bytes, SGL header 1.33): flags 0x89c03 (Gouraud, texture, mipmap offset, D3D faces, vertex fog, bilinear), 0x81e03 translucent by vertex alpha
+0x4310f0 highscores_load  reads HighVersion (0x6b; another: High Scores deleted, nothing loaded) and HSZBuffer ("F1C" + 3 bytes + zlib) from the game's key, unpacks it, parses it (0x430eb0)
+0x4311f0 highscores_save  packs the best times (0x430cd0), compresses them and writes HSZBuffer (RegSetValueExA, type 7); called after each race (0x43e561, 0x443e1d) and at the end (0x433c3c)
+0x430eb0 highscores_parse  the unpacked buffer into the table at 0x86e580 (0xe3 bytes a track: name, 3 lists of 0x28-byte entries: name, time in ms at +0x22); track count in 0x55b744
+0x430cd0 highscores_pack  the table at 0x86e580 into a 0x4000-byte buffer (cursor 0x55b73c, used 0x55b734, size 0x55b740)
