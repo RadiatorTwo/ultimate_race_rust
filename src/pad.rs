@@ -15,13 +15,12 @@
 //! - The left stick always steers (the kit's binding rows take buttons): beyond the dead zone
 //!   by the game's own curve (`CURVE`, from its joystick sensitivity), so that setting works
 //!   for the pad too.
-//! - The game steers an analog control further than a key at speed: its wheel angle is the
-//!   control's value times a factor that falls slowly with the speed (0x459910; a third of it
-//!   at 130 km/h still two thirds), a key's full lock one that falls fast (an eighth there),
-//!   and only a control pushed beyond half is held to the key's lock. A stick pushed a little
-//!   so steered more than a key held down, and the car broke away at once. `steer` makes the
-//!   stick's value a part of the key's lock at the car's speed: full stick is what a key does
-//!   (below 55 km/h a little less: the game gives an analog control no more).
+//! - The stick does not go through the game's steering of an analog control (0x459910): that
+//!   takes a fourth of the way to its target each frame, whatever the frame's length (half a
+//!   second at the frame rates of 1998, at once at today's: the car broke away at the
+//!   smallest push), and its lock falls far more slowly with the speed than a key's. `steer`
+//!   sets the wheels' angle itself: the stick's part of a key's lock at the car's speed,
+//!   followed in time (`FOLLOW`). Full stick is what a key held down reaches.
 //! - A joystick control in the mode's table (the game's "joystick" mode: stick up accelerates)
 //!   gets no answer: the pad does only what its bindings say.
 
@@ -43,15 +42,14 @@ const CURVE: Us = Us(0x537aa0);
 /// steer right (+ 0x460, doubles) and whether each is analog (+ 0x478, + 0x479, bytes), by the
 /// car's speed (+ 0x598, a double in m/s), to the wheels' angle (+ 0xebc).
 pub const STEER: Us = Us(0x459910);
-/// `STEER`'s numbers (doubles): the speed up to which the lock stays (30 km/h); a key's lock
-/// up to there, and beyond it 1 / ((speed - `SLOW`) * `KEY_FALL` - `KEY_BASE`); an analog
-/// control's factor up to there, and beyond it divided by (speed * `ANALOG_FALL` + 1).
+/// `STEER`'s numbers (doubles): the speed up to which a key's lock stays (30 km/h); the lock
+/// up to there, and beyond it 1 / ((speed - `SLOW`) * `KEY_FALL` - `KEY_BASE`).
 const SLOW: Us = Us(0x505380);
 const KEY_LOCK: Us = Us(0x5053a8);
 const KEY_FALL: Us = Us(0x5053b0);
 const KEY_BASE: Us = Us(0x5053b8);
-const ANALOG_LOCK: Us = Us(0x5053c0);
-const ANALOG_FALL: Us = Us(0x5053c8);
+/// The length of the game's frame in seconds (a double).
+const FRAME_TIME: Us = Us(0x839260);
 
 /// The tasks (their index in `TASKS`). Task 8 is read and never used.
 const ACCELERATE: u32 = 0;
@@ -159,26 +157,35 @@ fn dead_zone() -> u32 {
     v
 }
 
-/// How finely the stick steers near its middle: an exponent on top of the game's own curve
-/// (REG_DWORD `PadSteering`, an index; `u32::MAX`: not read yet).
-const STEERING: [(&str, f64); 3] = [("Direct", 1.0), ("Medium", 1.5), ("Fine", 2.0)];
-const STEERING_DEFAULT: u32 = 1;
-static STEERING_CHOSEN: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The stick's sensitivity, 0...100 in steps of `SENSITIVITY_STEP` (REG_DWORD
+/// `PadSensitivity`; `u32::MAX`: not read yet): how much a small push steers. Full stick is
+/// a key's lock at every setting.
+const SENSITIVITY_STEP: u32 = 5;
+const SENSITIVITY_DEFAULT: u32 = 60;
+static SENSITIVITY: AtomicU32 = AtomicU32::new(u32::MAX);
 
-fn steering() -> usize {
-    let v = STEERING_CHOSEN.load(Ordering::Relaxed);
+fn sensitivity() -> u32 {
+    let v = SENSITIVITY.load(Ordering::Relaxed);
     if v != u32::MAX {
-        return v as usize;
+        return v;
     }
-    let v = dword("PadSteering")
-        .filter(|&v| (v as usize) < STEERING.len())
-        .unwrap_or(STEERING_DEFAULT);
-    STEERING_CHOSEN.store(v, Ordering::Relaxed);
-    v as usize
+    let v = dword("PadSensitivity")
+        .filter(|&v| v <= 100 && v % SENSITIVITY_STEP == 0)
+        // the three choices this was before (`PadSteering`: Direct, Medium, Fine)
+        .or_else(|| [80, 60, 40].get(dword("PadSteering")? as usize).copied())
+        .unwrap_or(SENSITIVITY_DEFAULT);
+    SENSITIVITY.store(v, Ordering::Relaxed);
+    v
+}
+
+/// The exponent a sensitivity puts on top of the game's own curve: 3 at 0 (a small push
+/// steers hardly at all), 1.5 at 60, 1 at 80 (the game's curve alone), 0.5 at 100.
+fn exponent(sensitivity: u32) -> f64 {
+    3.0 - 2.5 * sensitivity.min(100) as f64 / 100.0
 }
 
 /// The settings menu's Gamepad page: a row per binding (Enter or A, then the pad's button:
-/// added; X or Delete: none), then the stick's steering and dead zone.
+/// added; X or Delete: none), then the stick's sensitivity and dead zone.
 pub fn page() -> options::Page {
     let binds = (0..BINDS.len()).map(|k| {
         let note = match BINDS[k].task {
@@ -218,12 +225,16 @@ pub fn page() -> options::Page {
         },
     );
     let fine = Row::choice(
-        "Stick steering",
-        "How finely the stick steers near its middle",
-        || (STEERING.iter().map(|s| s.0.into()).collect(), steering()),
+        "Steering sensitivity",
+        "How much a small push of the stick steers. Full stick steers the same at any setting",
+        || {
+            let steps = (0..=100 / SENSITIVITY_STEP).map(|k| format!("{}%", k * SENSITIVITY_STEP));
+            (steps.collect(), (sensitivity() / SENSITIVITY_STEP) as usize)
+        },
         |k| {
-            STEERING_CHOSEN.store(k as u32, Ordering::Relaxed);
-            advapi32::set_value("", "PadSteering", 4, &(k as u32).to_le_bytes());
+            let v = k as u32 * SENSITIVITY_STEP;
+            SENSITIVITY.store(v, Ordering::Relaxed);
+            advapi32::set_value("", "PadSensitivity", 4, &v.to_le_bytes());
         },
     );
     options::Page {
@@ -265,7 +276,7 @@ fn strength(task: u32, p: &dinput::Pad, curve: f64) -> (f32, bool) {
     if !matches!(task, STEER_LEFT | STEER_RIGHT) {
         return buttons;
     }
-    let curve = curve * STEERING[steering()].1;
+    let curve = curve * exponent(sensitivity());
     let stick = steered(task, p.stick[0], dead_zone() as f32 / 100.0, curve);
     if stick > buttons.0 {
         (stick, true)
@@ -309,66 +320,64 @@ pub fn task_value(c: &mut Cpu) {
 /// the stick does not steer that way).
 static STICK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `STEER`'s numbers, read from the game.
-struct Locks {
+/// A key's lock by the speed, from `STEER`'s numbers.
+struct Lock {
     slow: f64,
-    key_lock: f64,
-    key_fall: f64,
-    key_base: f64,
-    analog_lock: f64,
-    analog_fall: f64,
+    lock: f64,
+    fall: f64,
+    base: f64,
 }
 
-impl Locks {
-    /// The wheels' angle for a key held down at `speed`.
-    fn key(&self, speed: f64) -> f64 {
+impl Lock {
+    /// The wheels' angle for a key held down at `speed` (m/s).
+    fn at(&self, speed: f64) -> f64 {
         if speed <= self.slow {
-            self.key_lock
+            self.lock
         } else {
-            1.0 / ((speed - self.slow) * self.key_fall - self.key_base)
+            1.0 / ((speed - self.slow) * self.fall - self.base)
         }
-    }
-
-    /// The factor on an analog control's value at `speed`.
-    fn analog(&self, speed: f64) -> f64 {
-        if speed <= self.slow {
-            self.analog_lock
-        } else {
-            self.analog_lock / (speed * self.analog_fall + 1.0)
-        }
-    }
-
-    /// The value for the game that steers the part `v` (0...1) of a key's lock at `speed`.
-    fn value(&self, v: f64, speed: f64) -> f64 {
-        (v * self.key(speed) / self.analog(speed)).clamp(0.0, 1.0)
     }
 }
 
-/// The game's `STEER`: the stick's value as a part of a key's lock at the car's speed (see
-/// the module's head), then the game's own.
+/// How fast the wheels follow the stick: the time in which two thirds of the way are done.
+const FOLLOW: f64 = 0.06;
+
+/// The wheels' angle after `dt` seconds on the way from `angle` to `target`.
+fn followed(angle: f64, target: f64, dt: f64) -> f64 {
+    angle + (target - angle) * (1.0 - (-dt.max(0.0) / FOLLOW).exp())
+}
+
+/// The game's `STEER`, then for the player's car steered by the stick the wheels' angle of
+/// our own: the stick's part of a key's lock at the car's speed (see the module's head).
 pub fn steer(c: &mut Cpu) {
     let m = mem();
     let car = c.r[ECX];
     let double = |a: u32| f64::from_bits(m.rd32(a) as u64 | (m.rd32(a + 4) as u64) << 32);
-    for (side, (value, analog)) in [(0x458, 0x478), (0x460, 0x479)].into_iter().enumerate() {
-        let v = double(car + value);
-        // the player's car, steered by the stick (other cars and controls: as they are)
-        if m.rd8(car + analog) == 0 || v <= 0.0 || v.to_bits() != STICK[side].load(Ordering::Relaxed) {
-            continue;
-        }
-        let locks = Locks {
-            slow: double(SLOW.at()),
-            key_lock: double(KEY_LOCK.at()),
-            key_fall: double(KEY_FALL.at()),
-            key_base: double(KEY_BASE.at()),
-            analog_lock: double(ANALOG_LOCK.at()),
-            analog_fall: double(ANALOG_FALL.at()),
-        };
-        let v = locks.value(v, double(car + 0x598).abs()).to_bits();
-        m.wr32(car + value, v as u32);
-        m.wr32(car + value + 4, (v >> 32) as u32);
-    }
+    // the stick's value, to the left negative (other cars and controls: the game's own)
+    let stick = [(0x458, 0x478, -1.0), (0x460, 0x479, 1.0)]
+        .into_iter()
+        .enumerate()
+        .find_map(|(side, (value, analog, sign))| {
+            let v = double(car + value);
+            let ours = v > 0.0 && v.to_bits() == STICK[side].load(Ordering::Relaxed);
+            (m.rd8(car + analog) != 0 && ours).then_some(sign * v)
+        });
+    let before = double(car + 0xebc);
     call_original(c, STEER.at());
+    let Some(stick) = stick else { return };
+    let lock = Lock {
+        slow: double(SLOW.at()),
+        lock: double(KEY_LOCK.at()),
+        fall: double(KEY_FALL.at()),
+        base: double(KEY_BASE.at()),
+    };
+    let target = stick * lock.at(double(car + 0x598).abs());
+    let angle = followed(before, target, double(FRAME_TIME.at())).to_bits();
+    // the angle and the game's copy of it
+    for at in [0xebc, 0xec4] {
+        m.wr32(car + at, angle as u32);
+        m.wr32(car + at + 4, (angle >> 32) as u32);
+    }
 }
 
 #[cfg(test)]
@@ -392,38 +401,44 @@ mod tests {
     }
 
     #[test]
-    fn full_stick_is_a_keys_lock() {
+    fn a_keys_lock_by_the_speed() {
         // the game's numbers
-        let l = Locks {
+        let l = Lock {
             slow: 25.0 / 3.0,
-            key_lock: 2.0 / 3.0,
-            key_fall: 0.4,
-            key_base: -1.6,
-            analog_lock: 1.0 / 3.0,
-            analog_fall: 1.0 / 69.0,
+            lock: 2.0 / 3.0,
+            fall: 0.4,
+            base: -1.6,
         };
-        // the wheels' angle the game makes of a value: its factor, held to the key's lock
-        // only beyond half
-        let angle = |v: f64, s: f64| {
-            let a = v * l.analog(s);
-            if v > 0.5 { a.min(l.key(s)) } else { a }
-        };
-        // at 130 km/h a key's lock is small, and half a stick as the game has it far beyond
-        let s = 130.0 / 3.6;
-        assert!((l.key(s) - 0.0789).abs() < 1e-3);
-        assert!(angle(0.5, s) > 1.3 * l.key(s));
-        // ours: the stick's part of the key's lock at every speed (never more than the game
-        // gives an analog control at all, which below 55 km/h is less than a key's lock)
-        for s in [10.0, 20.0, s, 60.0] {
-            for v in [0.1, 0.5, 1.0] {
-                let want = (v * l.key(s)).min(l.analog(s));
-                assert!((angle(l.value(v, s), s) - want).abs() < 1e-9, "{v} at {s}");
-            }
-        }
-        assert!((angle(l.value(1.0, s), s) - l.key(s)).abs() < 1e-9);
-        // slower than 30 km/h the game's analog lock is half a key's: all of it at half stick
-        assert_eq!(l.value(0.5, 5.0), 1.0);
-        assert_eq!(l.value(0.25, 5.0), 0.5);
+        assert_eq!(l.at(0.0), 2.0 / 3.0);
+        assert_eq!(l.at(25.0 / 3.0), 2.0 / 3.0);
+        // measured in the game with Left held at 29 m/s: 0.100
+        assert!((l.at(29.0) - 0.101).abs() < 1e-3);
+        assert!((l.at(130.0 / 3.6) - 0.0789).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wheels_follow_the_stick_in_time() {
+        // no step: little after a frame, two thirds after `FOLLOW`, there after half a second
+        assert!(followed(0.0, 0.1, 0.002) < 0.004);
+        assert!((followed(0.0, 0.1, FOLLOW) - 0.0632).abs() < 1e-4);
+        assert!((followed(0.0, 0.1, 0.5) - 0.1).abs() < 1e-4);
+        // the same in many small frames as in a few large ones
+        let run = |n: usize| (0..n).fold(0.0, |a, _| followed(a, 0.1, 0.12 / n as f64));
+        assert!((run(4) - run(240)).abs() < 1e-9);
+        // back to the middle too
+        assert!(followed(-0.1, 0.0, FOLLOW).abs() < 0.04);
+    }
+
+    #[test]
+    fn sensitivity_from_fine_to_direct() {
+        assert_eq!(exponent(0), 3.0);
+        assert_eq!(exponent(60), 1.5);
+        assert_eq!(exponent(80), 1.0);
+        assert_eq!(exponent(100), 0.5);
+        // more sensitive: a small push steers more, full stick the same
+        let pushed = |s| steered(STEER_RIGHT, 0.3, 0.0, exponent(s));
+        assert!(pushed(20) < pushed(60) && pushed(60) < pushed(100));
+        assert_eq!(steered(STEER_RIGHT, 1.0, 0.0, exponent(20)), 1.0);
     }
 
     #[test]

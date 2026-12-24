@@ -156,13 +156,16 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   manual 1-2-1, hand brake, view, pause, binding B to Accelerate in F10 and driving with it,
   main menu to "Choose a track". Not checked: a real pad in the user's hands, Lights (nothing
   seen by day), the other menu screens (sliders, name entry: a pad cannot type).
-  Stick far too sensitive (user, 2026-12-24): the game steers an analog control further than a
-  key at speed (0x459910: value * 1/3 / (speed / 69 + 1) against a key's 1 / ((speed - 8.33) *
-  0.4 + 1.6); only beyond half is it held to the key's lock), so half a stick at 130 km/h was
-  1.4 times a key's full lock. `pad::steer` makes the stick a part of the key's lock at the
-  car's speed; F10 "Stick steering" (Direct, Medium, Fine: an exponent on the game's curve,
-  Medium by default). Checked by scripted pad: 40% stick at 105 km/h changes lanes without
-  breaking away. Not yet felt by the user.
+  Stick far too sensitive (user, 2026-12-24; a first fix that only scaled the value did not
+  help): measured (wheel angle car + 0xebc per call of 0x459910, 480 calls a second) a key
+  held reaches its lock (0.10 at 29 m/s) in half a second, an analog value is there at once:
+  the game takes a fourth of the way each call, whatever its length. And while car + 0xedc is
+  set (0x459540; a state at steady speed) the lock is 0.45 at any speed, for keys too. Now
+  `pad::steer` sets the angle itself after the game's function: the stick's part of a key's
+  lock by the speed (never the 0.45), followed in time (two thirds in 60 ms). F10 "Steering
+  sensitivity" (0...100% in steps of 5, `PadSensitivity`: an exponent on the game's curve, 3
+  at 0, 1 at 80, 0.5 at 100; 60 by default). Measured: full stick 0.106 at 28 m/s, 0.35 of
+  the stick 0.0355 at 29 m/s with + 0xedc set. Not yet felt by the user.
 - [ ] framework behind recomp_kit (50 commits, copied at 850a1de): the kit now has the pad's
   dead zone row, wheels (`wheel.rs`), the game's own DirectInput force feedback on the pad's
   motors (`force_feedback.rs`; this game makes effects: 0x4a0db0, 0x4a0fe0), `pads_as_one`.
