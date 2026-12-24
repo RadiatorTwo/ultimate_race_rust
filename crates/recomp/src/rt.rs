@@ -160,18 +160,41 @@ impl Memory {
         base
     }
 
-    /// The pages (guest addresses) written in [lo, hi) since the last call, None where the
+    /// The pages (guest addresses) written in [lo, hi) since the watch started, None where the
     /// system does not tell (not Windows). The watch starts again.
     pub fn written(&self, lo: u32, hi: u32) -> Option<Vec<u32>> {
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+        self.watched(lo, hi, WRITE_WATCH_FLAG_RESET)
+    }
+
+    /// As `written`, the watch going on: the first write to a page after the watch starts is a
+    /// page fault, none when the pages told are written again before it does (`watch_again`).
+    pub fn written_so_far(&self, lo: u32, hi: u32) -> Option<Vec<u32>> {
+        self.watched(lo, hi, 0)
+    }
+
+    /// The watch over [lo, hi) starts again.
+    pub fn watch_again(&self, lo: u32, hi: u32) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Memory::ResetWriteWatch(
+                self.base.add(lo as usize) as _,
+                (hi - lo) as usize,
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = (lo, hi);
+    }
+
+    fn watched(&self, lo: u32, hi: u32, flags: u32) -> Option<Vec<u32>> {
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::System::Memory::GetWriteWatch;
-            const WRITE_WATCH_FLAG_RESET: u32 = 1;
             let n = ((hi - lo) as usize).div_ceil(0x1000);
             let mut pages = vec![std::ptr::null_mut(); n];
             let (mut count, mut gran) = (n, 0u32);
             let r = GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
+                flags,
                 self.base.add(lo as usize) as _,
                 (hi - lo) as usize,
                 pages.as_mut_ptr(),
@@ -190,7 +213,7 @@ impl Memory {
         }
         #[cfg(not(windows))]
         {
-            let _ = (lo, hi);
+            let _ = (lo, hi, flags);
             None
         }
     }
@@ -240,6 +263,8 @@ pub struct Dispatch {
     /// the same by address - `dense_base` (0: none): a lookup is one load
     pub dense: Vec<usize>,
     pub dense_base: u32,
+    /// `table`'s first function beyond `dense` (a DLL's)
+    pub far: usize,
     pub foreign_stub: usize,
     pub enter: extern "C" fn(*mut Cpu, *const u8),
     /// hooked functions (sorted): the host function and the recompiled original
@@ -287,14 +312,16 @@ pub extern "C" fn rt_lookup(cpu: *mut Cpu, addr: u32) -> *const u8 {
         }
     }
     // the imports' thunks (Glide's 1.2 million calls a second come through pointers) lie
-    // above every function
-    let found = if d.table.last().is_some_and(|l| addr > l.0) {
+    // between the EXE's functions and a DLL's, or above them all: no search
+    let far = &d.table[d.far..];
+    let found = if far.first().is_none_or(|f| addr < f.0) || far.last().is_some_and(|l| addr > l.0)
+    {
         Err(0)
     } else {
-        d.table.binary_search_by_key(&addr, |e| e.0)
+        far.binary_search_by_key(&addr, |e| e.0)
     };
     match found {
-        Ok(k) => d.table[k].1 as *const u8,
+        Ok(k) => far[k].1 as *const u8,
         Err(_) => {
             unsafe { (*cpu).foreign = addr };
             d.foreign_stub as *const u8
@@ -428,8 +455,8 @@ pub extern "C" fn rt_trap(cpu: *mut Cpu, addr: u32, kind: u32) {
 
 pub extern "C" fn rt_cpuid(cpu: *mut Cpu) {
     let c = unsafe { &mut *cpu };
-    // a plain Pentium with FPU, TSC, CX8 and CMOV; MMX (bit 23) only if the game wants it
-    // (`config::set_cpuid_mmx`): only movd/movq are lifted
+    // a Pentium MMX with FPU, TSC, CX8 and CMOV; MMX (bit 23) unless turned off for a
+    // measurement (`config::set_cpuid_mmx`)
     let mmx = if crate::config::cpuid_mmx() {
         0x0080_0000
     } else {
@@ -442,12 +469,26 @@ pub extern "C" fn rt_cpuid(cpu: *mut Cpu) {
     }
 }
 
+/// The clock RDTSC reads, in ns (`set_rdtsc_clock`).
+static RDTSC_CLOCK: OnceLock<fn() -> u64> = OnceLock::new();
+
+/// RDTSC reads `clock` (ns) instead of the time since the first RDTSC: the host's guest clock,
+/// so a game timed by RDTSC stands still when the host stops the guest's clock (a menu over
+/// the game, a savestate). Set once, before the game runs.
+pub fn set_rdtsc_clock(clock: fn() -> u64) {
+    let _ = RDTSC_CLOCK.set(clock);
+}
+
+/// A counter at 1 GHz (ns): games divide it by their own measure (cycles over a Sleep).
 pub extern "C" fn rt_rdtsc(cpu: *mut Cpu) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    let t = START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos() as u64;
+    let t = match RDTSC_CLOCK.get() {
+        Some(clock) => clock(),
+        None => START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64,
+    };
     let c = unsafe { &mut *cpu };
     c.r[EAX] = t as u32;
     c.r[EDX] = (t >> 32) as u32;

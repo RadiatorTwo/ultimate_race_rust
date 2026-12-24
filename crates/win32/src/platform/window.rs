@@ -120,6 +120,13 @@ pub fn on_main() -> bool {
     IS.with(|m| *m)
 }
 
+/// The host for a question only. None when it is in use further up this thread's stack (a
+/// menu's text asking for the display while the menu is drawn), and when there is none: the
+/// launcher shows the same texts in its own window, and a second event loop panics.
+fn try_with_host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
+    HOST.with(|h| h.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
 fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
     HOST.with(|h| {
         let mut h = h.borrow_mut();
@@ -174,6 +181,8 @@ pub fn pump(wait: Duration) {
     if !on_main() {
         return;
     }
+    // the window's display for the other threads (`refresh_hz`, `display_name`)
+    let _ = display();
     with_host(|h| {
         if let Some((px, w, hh)) = PENDING.lock().unwrap().take() {
             h.app.frame(&px, w, hh);
@@ -194,10 +203,16 @@ pub fn pump(wait: Duration) {
         }
         h.app.catch_cursor();
         scripted(&mut h.app.input);
-        // the settings menu: the game stands still while it is open, its clock too
+        // the game's menu bar (its pause) and the settings menu: the game stands still while
+        // one is open, its clock too
+        h.app.open_bar();
         h.app.options_input();
+        // player 1's Start (the pause): its state and the state the game got as a key; a menu
+        // takes it from the pad that works it
+        static START: Mutex<(bool, bool)> = Mutex::new((false, false));
         if h.app.options.is_some() {
             let clock = super::kernel32::guest_us();
+            super::force_feedback::hold(true);
             super::dinput::poll();
             let mut held = super::dinput::menu_state(OPTIONS_BUTTONS).0.buttons();
             while h.app.options.is_some() {
@@ -209,12 +224,18 @@ pub fn pump(wait: Duration) {
                 h.app.options_input();
                 held = h.app.options_pad(held);
             }
-            // the pad's presses were the menu's
+            // the pad's presses were the menu's, Start's too: held now (it closed the menu), it
+            // is no key for the game (only its going up is); let go of while the menu was open,
+            // the key the game got goes up now. Else the next Start would be no new press.
             super::dinput::forget_presses();
+            super::force_feedback::hold(false);
+            let held = super::dinput::current_pad(0).start();
+            let mut start = START.lock().unwrap();
+            start.0 = held;
+            start.1 |= held;
+            drop(start);
             super::kernel32::set_guest_us(clock);
         }
-        // player 1's Start (the pause); a menu takes it from the pad that works it
-        static START: Mutex<(bool, bool)> = Mutex::new((false, false));
         if let Some(down) = super::dinput::poll() {
             START.lock().unwrap().0 = down;
         }
@@ -261,9 +282,15 @@ pub fn pump(wait: Duration) {
     });
 }
 
+/// A menu's command (the game's menu bar): wParam the command's id.
+const WM_COMMAND: u32 = 0x111;
+
 /// More buttons that take the pad's turn in the settings menu (X unbinds, LB/RB the page;
 /// `options_pad`), besides `dinput`'s menu buttons.
 const OPTIONS_BUTTONS: u32 = (1 << 4) | (1 << 6) | (1 << 7);
+
+/// Every button of a pad: each takes its turn while a binding waits for one.
+const ALL_BUTTONS: u32 = 0x7fff;
 
 /// The first pad's buttons as keys while the game asks for them (`Game::pad_keys`: its menus
 /// that know the keyboard); the left stick counts as the D-pad. A key goes down with its button
@@ -281,8 +308,9 @@ fn pad_keys(input: &mut VecDeque<Input>) {
     for (on, bit) in [
         (p.stick[1] < -0.5, 11),
         (p.stick[1] > 0.5, 12),
-        (p.stick[0] < -0.5, 13),
-        (p.stick[0] > 0.5, 14),
+        // (a wheel's steering is no D-pad)
+        (!p.wheel && p.stick[0] < -0.5, 13),
+        (!p.wheel && p.stick[0] > 0.5, 14),
     ] {
         b |= (on as u32) << bit;
     }
@@ -832,6 +860,9 @@ struct Job {
     shot: bool,
 }
 
+/// How often the window's thread drew into the window itself (`App::draw`).
+static WINDOW_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The present thread's next picture, and whether it is drawing one.
 static PRESENTER: Mutex<(Option<Job>, bool)> = Mutex::new((None, false));
 static PRESENT_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -881,21 +912,29 @@ fn present_loop(parts: super::gl::SharedParts) {
     let mut sh = parts.make_current();
     // a picture shown without a screenshot (too soon after the last one): when it stays
     // (a title screen held for seconds after a burst of presents), it is shot later
-    let mut unshot: Option<super::gl::Look> = None;
+    // (its look, and the window's own drawings then: one since, e.g. a dialog over the paused
+    // game, is newer and was shot by the window's thread)
+    let mut unshot: Option<(super::gl::Look, u64)> = None;
     loop {
         let job = {
             let mut p = PRESENTER.lock().unwrap();
             if p.0.is_none() {
-                if let Some(look) = unshot.take() {
-                    p = PRESENT_CV.wait_timeout(p, SHOT_EVERY).unwrap().0;
+                if let Some((look, drawn)) = unshot.take() {
+                    p = PRESENT_CV
+                        .wait_timeout(p, SHOT_EVERY.max(shot_every()))
+                        .unwrap()
+                        .0;
                     if p.0.is_none() {
                         drop(p);
+                        if WINDOW_DRAWN.load(Ordering::Relaxed) != drawn {
+                            continue;
+                        }
                         if shot_due(false) {
                             if let Some((px, pw, ph)) = sh.shoot(&look) {
                                 write_shot(&px, pw, ph);
                             }
                         } else {
-                            unshot = Some(look);
+                            unshot = Some((look, drawn));
                         }
                         continue;
                     }
@@ -910,7 +949,8 @@ fn present_loop(parts: super::gl::SharedParts) {
         if let Some((px, pw, ph)) = sh.present(&job.look, job.fence, job.slot, job.shot) {
             write_shot(&px, pw, ph);
         }
-        unshot = (!job.shot && shot_path().is_some()).then_some(job.look);
+        unshot = (!job.shot && shot_path().is_some())
+            .then(|| (job.look, WINDOW_DRAWN.load(Ordering::Relaxed)));
         PRESENTER.lock().unwrap().1 = false;
         PRESENT_CV.notify_all();
     }
@@ -918,8 +958,8 @@ fn present_loop(parts: super::gl::SharedParts) {
 
 /// --shot=file.png: the picture shown is written there (as the window shows it), at most
 /// every half second, and at every change of the overlay (for checks without looking). A
-/// `{t}` in the name is replaced by the time since start in ms (as in --input), so every
-/// picture is kept.
+/// `{t}` in the name is replaced by the time since start in ms (as in --input), a `{n}` by the
+/// screenshot's number, so every picture is kept.
 fn shot_path() -> Option<&'static String> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
     PATH.get_or_init(|| recomp::config::env("SHOT").ok_or(()).ok())
@@ -931,20 +971,49 @@ static LAST_SHOT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// The least time between two screenshots.
 const SHOT_EVERY: Duration = Duration::from_millis(500);
 
+/// `--shot-every=ms`: the least time between two screenshots (0: every picture shown, to look
+/// at motion picture by picture); half a second without it.
+fn shot_every() -> Duration {
+    static EVERY: OnceLock<Duration> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        recomp::config::env("SHOT_EVERY")
+            .and_then(|v| v.parse().ok())
+            .map_or(SHOT_EVERY, Duration::from_millis)
+    })
+}
+
+/// `--shot-from=ms`: no screenshots before this time since the start (with `--shot-every`
+/// for a short stretch of pictures).
+fn shot_started() -> bool {
+    static FROM: OnceLock<u128> = OnceLock::new();
+    let from = *FROM.get_or_init(|| {
+        recomp::config::env("SHOT_FROM")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    super::kernel32::start_time().elapsed().as_millis() >= from
+}
+
 fn shot_due(force: bool) -> bool {
     shot_path().is_some()
+        && shot_started()
         && (force
             || LAST_SHOT
                 .lock()
                 .unwrap()
-                .is_none_or(|t| t.elapsed() >= SHOT_EVERY))
+                .is_none_or(|t| t.elapsed() >= shot_every()))
 }
 
 fn write_shot(px: &[u32], w: u32, h: u32) {
     *LAST_SHOT.lock().unwrap() = Some(std::time::Instant::now());
     if let Some(path) = shot_path() {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = super::kernel32::start_time().elapsed().as_millis();
-        let _ = std::fs::write(path.replace("{t}", &format!("{t:06}")), png(px, w, h));
+        let name = path
+            .replace("{t}", &format!("{t:06}"))
+            .replace("{n}", &format!("{n:05}"));
+        let _ = std::fs::write(name, png(px, w, h));
     }
 }
 
@@ -1091,78 +1160,104 @@ pub fn display_modes() -> ((u32, u32), Vec<(u32, u32)>) {
     })
 }
 
-/// The display's refreshes as the desktop's compositor keeps them: when one is (the last or
-/// the next) and the time between two (None when unknown: not Windows, no compositor). Pictures paced by a
-/// clock of their own drift against the display's; this lets a pace keep to its refreshes
-/// (`tween::Pacer::pace_on`).
+/// The refresh rate the desktop's compositor keeps (Hz): the main display's, for the log. Never
+/// to pace by (LESSONS, Vsync; `vblank::grid` has the refreshes of the window's display).
 #[cfg(windows)]
-pub fn vblank() -> Option<(std::time::Instant, Duration)> {
+pub fn compositor_hz() -> Option<f64> {
     use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
-    use windows_sys::Win32::System::Performance::{
-        QueryPerformanceCounter, QueryPerformanceFrequency,
-    };
+    use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
     let mut info: DWM_TIMING_INFO = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
-    let (mut now, mut freq) = (0i64, 0i64);
-    let at = std::time::Instant::now();
-    unsafe {
-        if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) != 0
-            || QueryPerformanceCounter(&mut now) == 0
-            || QueryPerformanceFrequency(&mut freq) == 0
-        {
-            return None;
-        }
-    }
-    if freq <= 0 || info.qpcRefreshPeriod == 0 || info.qpcVBlank == 0 {
-        return None;
-    }
-    let secs = |ticks: u64| Duration::from_secs_f64(ticks as f64 / freq as f64);
-    let period = secs(info.qpcRefreshPeriod);
-    // a refresh: the compositor gives the last or the next one
-    let (now, vb) = (now as u64, info.qpcVBlank);
-    let refresh = if vb <= now {
-        at.checked_sub(secs(now - vb))?
-    } else {
-        at + secs(vb - now)
+    let mut freq = 0i64;
+    let ok = unsafe {
+        DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) == 0
+            && QueryPerformanceFrequency(&mut freq) != 0
     };
-    Some((refresh, period))
+    (ok && info.qpcRefreshPeriod > 0).then(|| freq as f64 / info.qpcRefreshPeriod as f64)
 }
 
 #[cfg(not(windows))]
-pub fn vblank() -> Option<(std::time::Instant, Duration)> {
+pub fn compositor_hz() -> Option<f64> {
     None
 }
 
 /// The refresh rate of the display the window is on (Hz), looked up again every 2 s (it
 /// changes when the window moves to another display). None when unknown, or when not yet
-/// looked up on the window's thread (other threads get the last value).
+/// looked up on the window's thread (other threads get the last value; `pump` looks it up).
 pub fn refresh_hz() -> Option<f64> {
-    static LAST: Mutex<Option<(std::time::Instant, Option<f64>)>> = Mutex::new(None);
+    display().hz
+}
+
+/// Is the window fullscreen on its display? As `refresh_hz` from any thread, up to 2 s old.
+pub fn fills_display() -> bool {
+    display().full
+}
+
+/// The name of the display the window is on (Windows: `\\\\.\\DISPLAY1`), known as `refresh_hz` is.
+pub fn display_name() -> Option<String> {
+    display().name
+}
+
+/// What is known of the window and its display (`display`).
+#[derive(Clone, Default, PartialEq)]
+struct Display {
+    /// the display's refresh rate (`refresh_hz`)
+    hz: Option<f64>,
+    name: Option<String>,
+    /// it is the main display
+    main: bool,
+    /// the window is fullscreen on it
+    full: bool,
+}
+
+/// The window's display, looked up again every 2 s (`refresh_hz`).
+fn display() -> Display {
+    static LAST: Mutex<Option<(std::time::Instant, Display)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if let Some((at, hz)) = *last {
+    if let Some((at, seen)) = &*last {
         if at.elapsed() < Duration::from_secs(2) || !on_main() {
-            return hz;
+            return seen.clone();
         }
     } else if !on_main() {
-        return None;
+        return Display::default();
     }
-    let hz = with_host(|h| {
-        h.app
-            .window
+    let looked = try_with_host(|h| {
+        let Some(w) = h.app.window.as_ref() else {
+            return (None, None, false, false);
+        };
+        let m = w.current_monitor();
+        let main = m.is_some() && m == w.primary_monitor();
+        let full = w.fullscreen().is_some();
+        let hz = m.as_ref().and_then(|m| m.refresh_rate_millihertz());
+        (hz, m.and_then(|m| m.name()), main, full)
+    });
+    // the host busy (asked from inside a menu) or not there (the launcher): the last value
+    let Some((hz, name, main, full)) = looked else {
+        return last
             .as_ref()
-            .and_then(|w| w.current_monitor())
-            .and_then(|m| m.refresh_rate_millihertz())
-    })
-    .filter(|&mhz| mhz >= 20_000)
-    .map(|mhz| mhz as f64 / 1000.0);
-    if last.is_none_or(|(_, old)| old != hz) {
+            .map_or(Display::default(), |(_, seen)| seen.clone());
+    };
+    let hz = hz
+        .filter(|&mhz| mhz >= 20_000)
+        .map(|mhz| mhz as f64 / 1000.0);
+    if last
+        .as_ref()
+        .is_none_or(|(_, old)| old.hz != hz || old.main != main)
+    {
         log!(
-            "display: refresh rate {}",
-            hz.map_or("unknown".into(), |hz| format!("{hz:.3} Hz"))
+            "display: refresh rate {}{}",
+            hz.map_or("unknown".into(), |hz| format!("{hz:.3} Hz")),
+            if main { "" } else { ", not the main display" }
         );
     }
-    *last = Some((std::time::Instant::now(), hz));
-    hz
+    let seen = Display {
+        hz,
+        name,
+        main,
+        full,
+    };
+    *last = Some((std::time::Instant::now(), seen.clone()));
+    seen
 }
 
 /// Is the window fullscreen?
@@ -1241,6 +1336,9 @@ impl App {
             return;
         }
         let was = self.options.is_some();
+        // drawn again only when something reached it: the present thread may be drawing the
+        // game's pictures under it all the time
+        let mut changed = false;
         let mut rest = VecDeque::new();
         let mut actions = Vec::new();
         while let Some(i) = self.input.pop_front() {
@@ -1251,6 +1349,7 @@ impl App {
                 if vk == key {
                     if down && !repeat {
                         self.toggle_options();
+                        changed = true;
                     }
                     continue;
                 }
@@ -1279,8 +1378,10 @@ impl App {
                 }
                 i => i,
             };
+            changed = true;
             if m.input(&i, &mut actions).is_err() {
-                self.options = None;
+                let m = self.options.take();
+                self.left(m);
             }
         }
         self.input = rest;
@@ -1288,27 +1389,37 @@ impl App {
             self.options_action(a);
         }
         match &self.options {
-            Some(m) => {
+            Some(m) if changed => {
                 let px = m.render(crate::game::game().options_key());
                 self.set_overlay(Some(px));
             }
+            Some(_) => {}
             None if was => self.set_overlay(None),
             None => {}
         }
     }
 
     /// The pads while the settings menu is open: each button pressed (since `held`) goes to it;
-    /// Start closes it. Returns the buttons held now.
+    /// Start closes it (a row waiting takes it: control 15). Returns the buttons held now.
     fn options_pad(&mut self, held: u32) -> u32 {
         use super::options::PadMenu;
         let start = super::dinput::poll() == Some(true);
-        let now = super::dinput::menu_state(OPTIONS_BUTTONS).0.buttons();
+        // a row waiting takes any button, the menu only its own
+        let capturing = self.options.as_ref().is_some_and(|m| m.capturing());
+        let buttons = if capturing { ALL_BUTTONS } else { OPTIONS_BUTTONS };
+        let now = super::dinput::menu_state(buttons).0.buttons();
         let Some(m) = &mut self.options else {
             return now;
         };
         let mut actions = Vec::new();
-        let mut open = !start;
-        for b in (0..15).filter(|&b| (now & !held) >> b & 1 != 0) {
+        // a control just learned: its press (a wheel's button) is not the menu's
+        let learned = m.learn();
+        let mut open = !start || capturing;
+        if start && capturing && !learned {
+            let _ = m.pad(15, PadMenu::None, &mut actions);
+        }
+        let pressed = if learned { 0 } else { now & !held };
+        for b in (0..15).filter(|&b| pressed >> b & 1 != 0) {
             // our button numbers (`dinput::CONTROLS`)
             let what = match b {
                 11 => PadMenu::Up,
@@ -1327,12 +1438,13 @@ impl App {
             }
         }
         if !open {
-            self.options = None;
+            let m = self.options.take();
+            self.left(m);
         }
         for a in actions {
             self.options_action(a);
         }
-        if now != held || !open {
+        if now != held || !open || learned || start {
             match &self.options {
                 Some(m) => {
                     let px = m.render(crate::game::game().options_key());
@@ -1345,8 +1457,11 @@ impl App {
     }
 
     fn toggle_options(&mut self) {
-        if self.options.take().is_some() {
-            return;
+        match self.options.take() {
+            // over the game's menu bar: the settings, the bar again after them
+            Some(m) if m.is_bar() => super::menu::show_bar_again(),
+            Some(_) => return,
+            None => {}
         }
         let display = self
             .window
@@ -1362,6 +1477,58 @@ impl App {
             display,
             full,
         ));
+    }
+
+    /// The game's menu bar, once it sets one (`Game::menu_bar`), unless a menu or dialog is up.
+    fn open_bar(&mut self) {
+        use super::options::{Menu, Page, Row};
+        let crate::game::MenuBar::Shown { hidden, .. } = crate::game::game().menu_bar() else {
+            return;
+        };
+        if self.options.is_some() || super::dialog::any_open() {
+            return;
+        }
+        let Some((hwnd, menus)) = super::menu::new_bar() else {
+            return;
+        };
+        let pages: Vec<Page> = menus
+            .into_iter()
+            .map(|m| Page {
+                title: m.title,
+                rows: m
+                    .items
+                    .into_iter()
+                    .filter(|(_, id)| !hidden.contains(id))
+                    .map(|(text, id)| {
+                        Row::command(text, move || super::user32::post(hwnd, WM_COMMAND, id, 0))
+                    })
+                    .collect(),
+            })
+            .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let m = Menu::bar(pages);
+        let px = m.render(crate::game::game().options_key());
+        self.options = Some(m);
+        self.set_overlay(Some(px));
+    }
+
+    /// A menu closed: the game's menu bar left without a command chooses its way back
+    /// (`MenuBar::Shown`), or shows again.
+    fn left(&mut self, m: Option<super::options::Menu>) {
+        use crate::game::MenuBar;
+        if !m.is_some_and(|m| m.is_bar() && !m.chosen()) {
+            return;
+        }
+        match crate::game::game().menu_bar() {
+            MenuBar::Shown { back: Some(id), .. } => {
+                if let Some(hwnd) = super::menu::bar_window() {
+                    super::user32::post(hwnd, WM_COMMAND, id, 0);
+                }
+            }
+            _ => super::menu::show_bar_again(),
+        }
     }
 
     fn options_action(&mut self, a: super::options::Action) {
@@ -1417,6 +1584,7 @@ impl App {
         let want_shot = shot_due(self.overlay_changed);
         self.unshot = !want_shot && shot_path().is_some();
         let mark = self.mark_shot.take();
+        WINDOW_DRAWN.fetch_add(1, Ordering::Relaxed);
         if let Some((px, w, h)) = gl.draw(size.width, size.height, want_shot || mark.is_some()) {
             if want_shot {
                 write_shot(&px, w, h);

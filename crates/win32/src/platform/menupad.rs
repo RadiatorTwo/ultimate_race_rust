@@ -283,7 +283,9 @@ pub fn step(input: &mut VecDeque<Input>, frame: (u32, u32)) -> Step {
                 let r = items
                     .iter()
                     .copied()
-                    .find(|r| from.0 >= r.0 && from.0 < r.0 + r.2 && from.1 >= r.1 && from.1 < r.1 + r.3)
+                    .find(|r| {
+                        from.0 >= r.0 && from.0 < r.0 + r.2 && from.1 >= r.1 && from.1 < r.1 + r.3
+                    })
                     .or_else(|| nearest(&items, None, None, from, (0, 1)).map(|k| items[k]));
                 if let Some(r) = r {
                     let (x, y) = centre(&r);
@@ -350,12 +352,14 @@ fn in_overlay(r: Rect, frame: (u32, u32)) -> Rect {
 /// The focus frame around item r (overlay pixels), as an overlay (ARGB, OV_W x OV_H).
 fn frame_around(r: Rect) -> Vec<u32> {
     let mut px = vec![0u32; (OV_W * OV_H) as usize];
-    // gold, 2 pixels wide, with a soft pixel either side
+    // the game's focus colour (Game::palette), 2 pixels wide, with a soft pixel either side
+    let focus = crate::game::game().palette().focus;
+    let soft = focus & 0x00ff_ffff | 0x6000_0000;
     let rings = [
-        (4, 0x60ff_d040),
-        (3, 0xffff_d040),
-        (2, 0xffff_d040),
-        (1, 0x60ff_d040),
+        (4, soft),
+        (3, focus),
+        (2, focus),
+        (1, soft),
     ];
     for (grow, colour) in rings {
         let (x0, y0, x1, y1) = (
@@ -425,7 +429,10 @@ mod tests {
         let now = Instant::now();
         let right = Some((1, 0));
         assert_eq!(repeat(&mut s, right, now), right);
-        assert_eq!(repeat(&mut s, right, now + FIRST_REPEAT - Duration::from_millis(1)), None);
+        assert_eq!(
+            repeat(&mut s, right, now + FIRST_REPEAT - Duration::from_millis(1)),
+            None
+        );
         assert_eq!(repeat(&mut s, right, now + FIRST_REPEAT), right);
         assert_eq!(repeat(&mut s, right, now + FIRST_REPEAT + REPEAT), right);
         assert_eq!(repeat(&mut s, None, now + FIRST_REPEAT + REPEAT), None);

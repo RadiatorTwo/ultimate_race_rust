@@ -62,6 +62,8 @@ pub fn run(g: &'static dyn Game) -> ! {
     // takes the base as a constant when it is at rt::FIXED_BASE
     platform::reserve_memory();
     output();
+    // RDTSC is the guest's clock too: it stands still while the settings menu is open
+    recomp::rt::set_rdtsc_clock(platform::kernel32::guest_ns);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = g.command(&args) {
         std::process::exit(code);
@@ -163,9 +165,8 @@ fn start() -> u32 {
 
 /// The start window's bar over compiling: decoding the functions takes about the first 15 %,
 /// lifting the next 25 %, compiling on every core most of the rest (as measured on first
-/// starts; linking the cached code is quick).
-/// Only compiling counts the functions: lifting goes through the same ones before, and a count
-/// in both looked as if it started again.
+/// starts; linking the cached code is quick). Only compiling counts the functions: lifting goes
+/// through the same ones before, and a count in both looked as if it started again.
 fn compile_progress(step: recomp::jit::Step, done: usize, total: usize) {
     use recomp::jit::Step;
     let part = done as f32 / total.max(1) as f32;

@@ -138,25 +138,6 @@ fn set_bound(k: usize, v: u32) {
     advapi32::set_value("", BINDS[k].value, 4, &v.to_le_bytes());
 }
 
-/// The stick's dead zones to choose from, in percent: inside it nothing, beyond it 0...1 (0
-/// for hall-effect sticks).
-const DEAD_ZONES: [u32; 9] = [0, 1, 2, 3, 5, 8, 10, 15, 20];
-const DEAD_ZONE_DEFAULT: u32 = 10;
-/// The dead zone chosen (REG_DWORD `PadDeadZone`, the kit's name; `u32::MAX`: not read yet).
-static DEAD_ZONE: AtomicU32 = AtomicU32::new(u32::MAX);
-
-fn dead_zone() -> u32 {
-    let v = DEAD_ZONE.load(Ordering::Relaxed);
-    if v != u32::MAX {
-        return v;
-    }
-    let v = dword("PadDeadZone")
-        .filter(|v| DEAD_ZONES.contains(v))
-        .unwrap_or(DEAD_ZONE_DEFAULT);
-    DEAD_ZONE.store(v, Ordering::Relaxed);
-    v
-}
-
 /// The stick's sensitivity, 0...100 in steps of `SENSITIVITY_STEP` (REG_DWORD
 /// `PadSensitivity`; `u32::MAX`: not read yet): how much a small push steers. Full stick is
 /// a key's lock at every setting.
@@ -185,7 +166,8 @@ fn exponent(sensitivity: u32) -> f64 {
 }
 
 /// The settings menu's Gamepad page: a row per binding (Enter or A, then the pad's button:
-/// added; X or Delete: none), then the stick's sensitivity and dead zone.
+/// added; X or Delete: none), then the stick's sensitivity and the kit's dead zone
+/// (`dinput::pad_dead_zone`, the same one for the menus and the game's own joystick).
 pub fn page() -> options::Page {
     let binds = (0..BINDS.len()).map(|k| {
         let note = match BINDS[k].task {
@@ -209,21 +191,6 @@ pub fn page() -> options::Page {
             move || set_bound(k, 0),
         )
     });
-    let dead = Row::choice(
-        "Stick dead zone",
-        "Stick travel ignored around the middle. 0 for hall-effect sticks",
-        || {
-            let cur = DEAD_ZONES.iter().position(|&v| v == dead_zone());
-            (
-                DEAD_ZONES.iter().map(|v| format!("{v}%")).collect(),
-                cur.unwrap_or(0),
-            )
-        },
-        |k| {
-            DEAD_ZONE.store(DEAD_ZONES[k], Ordering::Relaxed);
-            advapi32::set_value("", "PadDeadZone", 4, &DEAD_ZONES[k].to_le_bytes());
-        },
-    );
     let fine = Row::choice(
         "Steering sensitivity",
         "How much a small push of the stick steers. Full stick steers the same at any setting",
@@ -239,7 +206,7 @@ pub fn page() -> options::Page {
     );
     options::Page {
         title: "Gamepad",
-        rows: binds.chain([fine, dead]).collect(),
+        rows: binds.chain([fine, options::pad_dead_zone()]).collect(),
     }
 }
 
@@ -277,7 +244,7 @@ fn strength(task: u32, p: &dinput::Pad, curve: f64) -> (f32, bool) {
         return buttons;
     }
     let curve = curve * exponent(sensitivity());
-    let stick = steered(task, p.stick[0], dead_zone() as f32 / 100.0, curve);
+    let stick = steered(task, p.stick[0], dinput::pad_dead_zone() as f32 / 100.0, curve);
     if stick > buttons.0 {
         (stick, true)
     } else {

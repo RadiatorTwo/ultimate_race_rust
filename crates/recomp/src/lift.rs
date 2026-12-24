@@ -19,6 +19,7 @@ use iced_x86::{ConditionCode, FlowControl, Instruction, MemorySize, Mnemonic, Op
 use std::collections::HashMap;
 use std::mem::offset_of;
 
+mod mmx;
 mod x87;
 
 /// Whether the x87 registers are cached in Cranelift values (off: every access goes to
@@ -93,6 +94,9 @@ fn plain(i: &Instruction) -> bool {
     ) || is_setcc(i)
         || is_cmovcc(i)
         || x87::is_x87(i.mnemonic())
+        // MMX registers are not the cached x87 ones
+        || mmx::is_mmx(i.mnemonic())
+        || matches!(i.mnemonic(), Movd | Movq | Movntq | Emms)
 }
 
 /// x87 arithmetic in a straight run that makes it worth a version of its own (`versions`).
@@ -149,16 +153,17 @@ pub fn unsupported(i: &Instruction) -> Option<String> {
     let ok = match m {
         Mov | Movzx | Movsx | Lea | Add | Adc | Sub | Sbb | Cmp | And | Or | Xor | Test | Inc
         | Dec | Neg | Not | Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Push | Pop | Pushad
-        | Popad | Pusha | Popa | Pushfd | Popfd | Pushf | Popf | Lahf | Sahf | Clc | Stc | Cmc | Cld | Std
-        | Xchg | Bt | Bts | Btr | Btc | Cdq | Cwde | Cbw | Cwd | Xlatb | Div | Idiv | Leave
-        | Nop | Wait | Pause | Cli | Sti | Cpuid | Rdtsc | Movsb | Movsw | Movsd | Stosb
-        | Stosw | Stosd | Lodsb | Lodsw | Lodsd | Scasb | Scasw | Scasd | Cmpsb | Cmpsw | Cmpsd
-        | Jmp | Call | Ret | Loop | Loope | Loopne | Jecxz | Jcxz | Int3 | Hlt | Ud2 | Int
-        | Into | Emms | In | Out => true,
+        | Popad | Pusha | Popa | Pushfd | Popfd | Pushf | Popf | Lahf | Sahf | Clc | Stc | Cmc
+        | Cld | Std | Xchg | Bt | Bts | Btr | Btc | Cdq | Cwde | Cbw | Cwd | Xlatb | Div | Idiv
+        | Leave | Nop | Wait | Pause | Cli | Sti | Cpuid | Rdtsc | Movsb | Movsw | Movsd
+        | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd | Scasb | Scasw | Scasd | Cmpsb | Cmpsw
+        | Cmpsd | Jmp | Call | Ret | Loop | Loope | Loopne | Jecxz | Jcxz | Int3 | Hlt | Ud2
+        | Int | Into | Emms | In | Out => true,
         // port input without rep (the gameport)
         Insb | Insw | Insd => !(i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix()),
-        Movd | Movq => (0..i.op_count())
-            .all(|k| i.op_kind(k) != OpKind::Register || !i.op_register(k).is_xmm()),
+        // xmm operands are refused above
+        Movd | Movq | Movntq => true,
+        _ if mmx::is_mmx(m) => true,
         Bswap => i.op0_register().is_gpr32(),
         // far pointers: the offset only (flat segments; Watcom's printf, %n)
         Les | Lds => i.op0_register().is_gpr32(),
@@ -927,7 +932,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.live = live;
         self.joins = joins;
         // the call's next instruction is reached from the inlined `ret`s (the cache is empty)
-        self.b.set_srcloc(cranelift_codegen::ir::SourceLoc::new(i.ip32()));
+        self.b
+            .set_srcloc(cranelift_codegen::ir::SourceLoc::new(i.ip32()));
         self.inlines.insert(t, inl);
     }
 
@@ -965,7 +971,37 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.ins().return_(&[]);
     }
 
-    /// Run a host helper on the synced state.
+    /// movs (`copy`) or stos of one `size`-byte element, forwards or backwards (DF): a compiler's
+    /// copy of a small structure is a row of them (Pandemonium: each a call to `rt_string`, 3 %
+    /// of the game thread).
+    fn move_one(&mut self, copy: bool, size: u32) {
+        let df = self
+            .b
+            .ins()
+            .load(I8, mf(), self.cpu, offset_of!(Cpu, df) as i32);
+        let df = self.b.ins().uextend(I32, df);
+        let back = self.b.ins().imul_imm_s(df, -2 * size as i64);
+        let step = self.b.ins().iadd_imm_s(back, size as i64);
+        let di = self.reg(7);
+        let v = if copy {
+            let si = self.reg(6);
+            let v = self.load(si, size);
+            let si = self.b.ins().iadd(si, step);
+            self.set_reg(6, si);
+            v
+        } else {
+            let a = self.reg(0);
+            if size == 4 {
+                a
+            } else {
+                self.b.ins().ireduce(ty(size), a)
+            }
+        };
+        self.store(di, v);
+        let di = self.b.ins().iadd(di, step);
+        self.set_reg(7, di);
+    }
+
     /// rep movs (`copy`) or rep stos of `size`-byte elements as a loop in the code, element by
     /// element as the CPU does (a copy onto a later part of its own source repeats a pattern).
     /// The game's memcpy and memset: ~22 million mostly short ones in two minutes of Recoil,
@@ -1015,6 +1051,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.b.switch_to_block(done);
     }
 
+    /// Run a host helper on the synced state.
     fn helper(&mut self, f: FuncRef, extra: Option<i64>) {
         self.store_state();
         match extra {
@@ -1814,8 +1851,9 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 let sp = self.b.ins().iadd_imm_s(sp, -(i.immediate16() as i64));
                 self.set_reg(4, sp);
             }
-            Movd | Movq => self.mmx_move(i),
+            Movd | Movq | Movntq => self.mmx_move(i),
             Emms => {} // MMX and x87 registers are kept apart
+            _ if mmx::is_mmx(m) => self.mmx(i),
             // hardware ports: the game polls the gameport (0x201); nothing is connected
             In => {
                 let v = self.iconst(
@@ -1871,6 +1909,8 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 let op = kind | size << 4 | rep << 8;
                 if rep == 1 && kind <= 1 {
                     self.rep_move(kind == 0, size as u32, op);
+                } else if rep == 0 && kind <= 1 {
+                    self.move_one(kind == 0, size as u32);
                 } else {
                     self.helper(self.refs.string, Some(op));
                 }
@@ -1879,7 +1919,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         false
     }
 
-    /// movd/movq between MMX registers (`Cpu::mm`), general registers and memory.
+    /// movd/movq/movntq between MMX registers (`Cpu::mm`), general registers and memory.
     fn mmx_move(&mut self, i: &Instruction) {
         let n = if i.mnemonic() == Mnemonic::Movd { 4 } else { 8 };
         let mm =
@@ -2518,7 +2558,8 @@ fn flag_set(bits: u32) -> u8 {
 /// where only a branch reads a few: in loops each became a block parameter Cranelift keeps,
 /// all computed in every pass (parity by popcnt, sign, overflow). Calls, returns, jumps out of
 /// the function or through a table count as reading all (code may pass flags across them);
-/// a shift or rotate by a count that may be 0 leaves the flags it sets (reads them too).
+/// a shift or rotate by a count that may be 0, and a repeated comparison (cmps, scas), may leave
+/// the flags it sets (reads them too).
 fn flag_liveness(code: &mut crate::discover::Code, addrs: &[u32]) -> HashMap<u32, u8> {
     use Mnemonic::*;
     let inside: std::collections::HashSet<u32> = addrs.iter().copied().collect();
@@ -2537,6 +2578,12 @@ fn flag_liveness(code: &mut crate::discover::Code, addrs: &[u32]) -> HashMap<u32
             if !sure {
                 uses |= defs;
             }
+        }
+        // comparing with ecx 0 compares nothing and leaves them too (`xor eax, eax; repe cmpsb`)
+        if matches!(i.mnemonic(), Cmpsb | Cmpsw | Cmpsd | Scasb | Scasw | Scasd)
+            && (i.has_repe_prefix() || i.has_repne_prefix())
+        {
+            uses |= defs;
         }
         let next = Some(i.next_ip32()).filter(|n| inside.contains(n));
         let target = direct_target(&i);

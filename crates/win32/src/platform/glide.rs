@@ -24,7 +24,7 @@ use super::gl::{compile, texture};
 use super::{arg, log, mem, thunk, thunk_not_implemented};
 use glow::HasContext;
 use recomp::rt::{Cpu, EDX};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -90,6 +90,18 @@ struct Lfb {
 /// pictures into the LFB (photos, video frames) has its pixels of this colour (565: 8, 4, 8)
 /// show what was there before. Such a game's copy can avoid it (one step of green more).
 pub const LFB_UNTOUCHED: u16 = 0x0821;
+/// A grLfbUnlock drawn: the game's pixels as it wrote them (its rows, 16 bits each), how, and
+/// the bands drawn of them (place, size, RGBA). A game that writes the same picture every frame
+/// (Pandemonium's main menu: its background, 640x480, ~1.6 ms to turn and send each time)
+/// has it drawn again as it was.
+struct LfbDrawn {
+    raw: Vec<u8>,
+    mode: u32,
+    lower: bool,
+    res: (u32, u32),
+    bands: Vec<((i32, i32), (u32, u32), Vec<u8>)>,
+}
+
 /// Rows apart that grLfbUnlock still draws in one band.
 const LFB_BAND_GAP: u32 = 8;
 
@@ -173,6 +185,31 @@ struct Texture {
     pal_stamp: u64,
     /// drawn at most once on each pixel (`State::once`)
     once: bool,
+    /// the average colour of `staged` (`texture_average`), once asked for
+    average: Option<[f32; 3]>,
+}
+
+/// The textures by TMU address: looked up at every primitive drawn (a tree of 2000 and std's
+/// hash each cost several percent of a game thread).
+type Textures = HashMap<u32, Texture, std::hash::BuildHasherDefault<AddrHasher>>;
+
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        // (the table takes its place from the low bits and a tag from the top ones)
+        let h = (self.0 ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ h >> 32;
+    }
 }
 
 /// Layers of the texture array at first: TMU memory holds 64 textures of 256x256 at 8 bits.
@@ -193,8 +230,8 @@ struct Hd {
     stale: bool,
 }
 
-/// Texture filtering when the game filters: 0 the original (bilinear, no mipmaps),
-/// 1 trilinear mipmaps, 2...16 also anisotropic.
+/// Texture filtering when the game filters (or always, `GlideExt::filter_all`): 0 the original
+/// (bilinear without mipmaps, or not filtered), 1 trilinear mipmaps, 2...16 also anisotropic.
 pub const FILTER_CHOICES: &[u32] = &[0, 1, 2, 4, 8, 16];
 static FILTER: AtomicU32 = AtomicU32::new(16);
 
@@ -234,6 +271,16 @@ pub fn msaa() -> u32 {
 pub fn set_msaa(n: u32) {
     super::advapi32::set_value("", "Msaa", 4, &n.to_le_bytes());
     MSAA.store(n, Ordering::Relaxed);
+}
+
+/// The filtering in use (`filtering` read at start, `set_filtering` since): Direct3D's as well.
+pub fn filtering_now() -> u32 {
+    FILTER.load(Ordering::Relaxed)
+}
+
+/// The samples per pixel in use (`msaa` read at start, `set_msaa` since): Direct3D's as well.
+pub fn msaa_now() -> u32 {
+    MSAA.load(Ordering::Relaxed)
 }
 
 /// At start, after the EXE is loaded.
@@ -307,7 +354,7 @@ struct Glide {
     /// the anisotropy set on the arrays, and the most the driver takes
     aniso: f32,
     aniso_max: f32,
-    textures: BTreeMap<u32, Texture>,
+    textures: Textures,
     downloads: u64,
     /// the texture palette (grTexDownloadTable, 0RGB) and a hash of it (`palette_hash`):
     /// textures of a palette format are converted again when drawn with another palette than
@@ -362,12 +409,19 @@ struct Glide {
     lfb: Option<Lfb>,
     /// grLfbUnlock's pixels (kept, not made anew each picture)
     lfb_rgba: Vec<u8>,
+    /// the last grLfbUnlock's: what the game wrote and the bands drawn of it (`LfbDrawn`)
+    lfb_last: Option<LfbDrawn>,
+    /// the texture of `blit` holds the last grLfbUnlock's only band
+    blit_holds_lfb: bool,
     /// drawing LFB pixels over the picture: a program and a texture
     blit: (glow::Program, glow::Texture),
     /// the glow's passes, once used (`bloom`)
     bloom: Option<super::bloom::Bloom>,
     /// the gaps' filling, once used (`fill_holes`)
     fill: Option<super::fill::Fill>,
+    /// a tiled background is being drawn, point sampled (`tiles`); its filter, once used
+    tiles: bool,
+    smooth: Option<super::smooth::Smooth>,
 }
 
 /// Glide's state, global: a game may draw from more than one thread (Nuclear Strike: its game
@@ -379,7 +433,7 @@ static GLIDE: Mutex<Option<Glide>> = Mutex::new(None);
 /// grSstWinClose and grSstWinOpen; POD downloads its cars' textures, opens the screen again
 /// and draws with them (the cars were white).
 struct Tmu {
-    textures: BTreeMap<u32, Texture>,
+    textures: Textures,
     downloads: u64,
     palette: Vec<u32>,
     palette_stamp: u64,
@@ -402,6 +456,18 @@ struct Local {
     /// the picture and its depth at the Glide screen's size, for reading them back
     /// (`read_screen`, `read_depth`)
     read: Option<(glow::Framebuffer, [glow::Renderbuffer; 2], (u32, u32))>,
+    /// the depth buffer's reads into pixel buffers, taking turns (`depth_late`)
+    depth_reads: [Option<DepthRead>; 2],
+    /// the slot read into last
+    depth_last: Option<usize>,
+}
+
+/// A read of the depth buffer into a pixel buffer: its size and origin (bottom row first), and
+/// the fence after it until it was waited for.
+struct DepthRead {
+    pbo: glow::Buffer,
+    key: (u32, u32, bool),
+    fence: Option<glow::Fence>,
 }
 
 impl Local {
@@ -419,6 +485,8 @@ impl Local {
                 fbos: HashMap::new(),
                 copy: [fbo(), fbo()],
                 read: None,
+                depth_reads: [None, None],
+                depth_last: None,
             }
         }
     }
@@ -430,6 +498,12 @@ impl Local {
             gl.delete_vertex_array(self.empty);
             for f in self.fbos.into_values().chain(self.copy) {
                 gl.delete_framebuffer(f);
+            }
+            for r in self.depth_reads.into_iter().flatten() {
+                gl.delete_buffer(r.pbo);
+                if let Some(f) = r.fence {
+                    gl.delete_sync(f);
+                }
             }
             if let Some((f, rbs, _)) = self.read {
                 gl.delete_framebuffer(f);
@@ -894,7 +968,9 @@ fn mask_storage(gl: &glow::Context, t: glow::Texture, (w, h): (u32, u32)) {
 
 /// The TMU addresses of the textures downloaded (`savestate`'s fingerprint).
 pub fn texture_addresses() -> Vec<u32> {
-    with(|g, _| g.textures.keys().copied().collect()).unwrap_or_default()
+    let mut a: Vec<u32> = with(|g, _| g.textures.keys().copied().collect()).unwrap_or_default();
+    a.sort_unstable();
+    a
 }
 
 /// The aspect drawn for a window of aspect `a` (None: Glide closes): the game's choice.
@@ -1084,6 +1160,7 @@ fn stage(t: &mut Texture, r0: u32, r1: u32, px: &[u8]) {
         alpha[2 * k..2 * k + 2].copy_from_slice(&if covered { [p[3], 0] } else { [0, p[3]] });
     }
     t.pending = Some(t.pending.map_or((r0, r1), |(a, b)| (a.min(r0), b.max(r1))));
+    t.average = None;
 }
 
 /// Whether a texture format reads the palette.
@@ -1094,6 +1171,14 @@ fn paletted(format: u32) -> bool {
 /// Whether a texture format reads an NCC table (YIQ_422, AYIQ_8422).
 fn ncc(format: u32) -> bool {
     matches!(format, 1 | 9)
+}
+
+/// A depth buffer's value (0..1) as Glide's z-buffer keeps it (ooz / 65535, larger nearer); a
+/// w-buffer's turned round as `buffer_clear` does (an approximation: Glide keeps w as a 4.12
+/// float). The cast saturates (below 0: 0, above 1: 0xffff).
+fn ooz(v: f32, w_buffer: bool) -> u16 {
+    let v = if w_buffer { 1.0 - v } else { v };
+    (v * 65535.0 + 0.5) as u16
 }
 
 /// 0xRRGGBB as a 565 pixel.
@@ -1319,7 +1404,7 @@ impl Glide {
                 hd: Hd::open(gl),
                 aniso: 0.0,
                 aniso_max,
-                textures: BTreeMap::new(),
+                textures: Textures::default(),
                 downloads: 0,
                 palette: vec![0; 256],
                 palette_stamp: palette_hash(&[0; 256]),
@@ -1360,9 +1445,13 @@ impl Glide {
                 saved: HashMap::new(),
                 lfb: None,
                 lfb_rgba: Vec::new(),
+                lfb_last: None,
+                blit_holds_lfb: false,
                 blit,
                 bloom: None,
                 fill: None,
+                tiles: false,
+                smooth: None,
             }
         }
     }
@@ -1837,7 +1926,12 @@ impl Glide {
         if self.batch.is_empty() {
             return;
         }
-        let s = self.state;
+        let mut s = self.state;
+        let filter = FILTER.load(Ordering::Relaxed);
+        // a game that never filters: the port's choice does, its soft chroma key edges too
+        s.linear |= filter != 0
+            && !self.tiles
+            && crate::game::game().glide().is_some_and(|x| x.filter_all());
         let fbo = self.draw_fbo(gl);
         let vao = self.local(gl).vao;
         unsafe {
@@ -1869,7 +1963,6 @@ impl Glide {
                 self.space.1 as f32,
             );
             gl.uniform_1_f32(u.left.as_ref(), beside.0 * per);
-            let filter = FILTER.load(Ordering::Relaxed);
             let mipmaps = filter != 0 && s.key & 0xff_ffff == 0;
             gl.uniform_1_i32(u.mipmaps.as_ref(), mipmaps as i32);
             gl.uniform_1_i32(u.tex_a.as_ref(), 1);
@@ -1996,6 +2089,7 @@ impl Glide {
                         blend = Some(b);
                     }
                     gl.draw_arrays(self.batch_mode, from as i32, (end - from) as i32);
+                    super::picture_log::draw(end - from);
                 }
                 from = end;
             }
@@ -2022,7 +2116,8 @@ impl Glide {
                 ..s
             } == self.state;
             if blend_only && !self.batch.is_empty() {
-                self.parts.push((self.batch.len() / VERTEX, self.state.blend));
+                self.parts
+                    .push((self.batch.len() / VERTEX, self.state.blend));
             } else {
                 self.flush(gl);
             }
@@ -2032,6 +2127,9 @@ impl Glide {
 
     /// Add vertices (GrVertex at guest addresses) as primitives of `mode`.
     fn add(&mut self, gl: &glow::Context, mode: u32, verts: &[u32]) {
+        if discarding() {
+            return;
+        }
         let m = mem();
         if let (1 | 2, &[a, b, c]) = (self.cull, verts) {
             // Glide's signed area (in its own y direction): negative or positive ones are culled
@@ -2045,8 +2143,17 @@ impl Glide {
         if self.hud.is_some() {
             self.place_hud(gl, verts);
         }
-        let once = self.tex.and_then(|a| self.textures.get(&a)).is_some_and(|t| t.once);
-        self.set(gl, |s| s.once = once);
+        // the texture as the primitive uses it, looked up once: (once, pending or of a palette
+        // format)
+        let (once, stale) = self
+            .tex
+            .and_then(|a| self.textures.get(&a))
+            .map_or((false, false), |t| {
+                (t.once, t.pending.is_some() || paletted(t.format))
+            });
+        if once != self.state.once {
+            self.set(gl, |s| s.once = once);
+        }
         if mode != self.batch_mode {
             self.flush(gl);
             self.batch_mode = mode;
@@ -2057,7 +2164,7 @@ impl Glide {
         // the combine units a byte each, then invert bits, texturing, the layer (12 bits: up to
         // MAX_LAYERS) and the replacement's layer + 1, its size
         let bytes = |u: [u32; 5]| u[0] | u[1] << 8 | u[2] << 16 | u[3] << 24;
-        if let Some(a) = self.tex {
+        if let Some(a) = self.tex.filter(|_| stale) {
             self.repalette(a);
             self.commit(gl, a);
         }
@@ -2104,10 +2211,13 @@ impl Glide {
         let flip = self.lower_left.then_some(self.space.1 as f32);
         let ext = crate::game::game().glide();
         let xy = |v: u32| {
-            let (x, y) = (unsnap(f32::from_bits(m.rd32(v))), unsnap(f32::from_bits(m.rd32(v + 4))));
+            let (x, y) = (
+                unsnap(f32::from_bits(m.rd32(v))),
+                unsnap(f32::from_bits(m.rd32(v + 4))),
+            );
             // the game's own place for the vertex (one more precise than Glide got)
             let (x, y) = ext
-                .and_then(|e| e.vertex(x, y, f32::from_bits(m.rd32(v + 0x20))))
+                .and_then(|e| e.vertex(v, x, y, f32::from_bits(m.rd32(v + 0x20))))
                 .unwrap_or((x, y));
             (x, flip.map_or(y, |h| h - y))
         };
@@ -2195,53 +2305,131 @@ impl Glide {
         [p(a, -h, -h), p(a, -h, h), p(b, h, -h), p(b, h, h)]
     }
 
-    /// The depth buffer so far at the Glide screen's size, rows from the top, as Glide keeps
-    /// it: z-buffer values (ooz, 0..0xffff, larger nearer). Motorhead reads it to see whether
-    /// a light is hidden (its halo and lens flare drawn or not).
-    fn read_depth(&mut self, gl: &glow::Context) -> Vec<u16> {
+    /// The picture (with `depth`: its depth) so far brought down to the Glide screen's size in
+    /// this thread's read framebuffer, left bound; the bottom row first if `lower`, else the
+    /// top one. Only the view's rectangle is read back: reading the whole target (up to the
+    /// window's size) and picking its pixels here was ~30% of a race in Motorhead.
+    fn to_read_fbo(&mut self, gl: &glow::Context, depth: bool, lower: bool) {
         self.flush(gl);
         let (tw, th) = (self.target.0 as i32, self.target.1 as i32);
-        let src = self.color_fbo(gl);
+        if depth {
+            // multisampled: its depth into the target's own first (a resolve keeps the size)
+            if let Some(ms) = self.ms_fbo(gl) {
+                let src = self.color_fbo(gl);
+                unsafe {
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(ms));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src));
+                    gl.blit_framebuffer(
+                        0,
+                        0,
+                        tw,
+                        th,
+                        0,
+                        0,
+                        tw,
+                        th,
+                        glow::DEPTH_BUFFER_BIT,
+                        glow::NEAREST,
+                    );
+                }
+            }
+        } else {
+            self.resolve(gl);
+        }
         let ([vx, vy, vw, vh], _) = self.view_rect();
         let (w, h) = self.res;
-        let ms = self.ms_fbo(gl);
+        let src = self.color_fbo(gl);
         let dst = self.read_fbo(gl);
-        let mut raw = vec![0u8; (w * h * 4) as usize];
+        let bit = if depth {
+            glow::DEPTH_BUFFER_BIT
+        } else {
+            glow::COLOR_BUFFER_BIT
+        };
+        // GL's rows from the bottom: the guest's first row at the bottom, or turned over
+        let (y0, y1) = if lower { (0, h as i32) } else { (h as i32, 0) };
         unsafe {
             gl.disable(glow::SCISSOR_TEST);
-            // multisampled: its depth into the target's own first (a resolve keeps the size)
-            if let Some(ms) = ms {
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(ms));
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(src));
-                gl.blit_framebuffer(
-                    0,
-                    0,
-                    tw,
-                    th,
-                    0,
-                    0,
-                    tw,
-                    th,
-                    glow::DEPTH_BUFFER_BIT,
-                    glow::NEAREST,
-                );
-            }
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(dst));
-            // (GL rows from the bottom)
             gl.blit_framebuffer(
                 vx.round() as i32,
                 (th as f32 - vy - vh).round() as i32,
                 (vx + vw).round() as i32,
                 (th as f32 - vy).round() as i32,
                 0,
-                0,
+                y0,
                 w as i32,
-                h as i32,
-                glow::DEPTH_BUFFER_BIT,
+                y1,
+                bit,
                 glow::NEAREST,
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(dst));
+        }
+    }
+
+    /// The picture (`depth`: the depth buffer) so far at the Glide screen's size, straight into
+    /// guest memory at `buf` (rows `LFB_STRIDE` apart, the bottom row first if `lower`), as
+    /// Glide keeps it: 565 pixels, or z-buffer values (ooz, 0..0xffff, larger nearer). The GPU
+    /// brings it down to the screen's size, turns it the right way up and converts the picture;
+    /// here only the read. (Converted and written pixel by pixel here, it was about a third of
+    /// a race in Motorhead.)
+    fn read_back(&mut self, gl: &glow::Context, depth: bool, buf: u32, lower: bool) {
+        let (w, h) = self.res;
+        let out = mem().slice(buf, (LFB_STRIDE * h) as usize);
+        if depth {
+            let w_buffer = matches!(self.state.depth_mode, 2 | 4);
+            self.depth(gl, lower, |z| {
+                // a plain loop per row into u16, vectorised (a branch and byte copies per
+                // pixel were ~10% of a race)
+                let mut row = vec![0u16; w as usize];
+                for (y, line) in z.chunks_exact(w as usize).enumerate() {
+                    for (d, &v) in row.iter_mut().zip(line) {
+                        *d = ooz(v, w_buffer);
+                    }
+                    let at = y * LFB_STRIDE as usize;
+                    // SAFETY: the row's u16 as bytes (x86: little-endian, as the guest's)
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(row.as_ptr() as *const u8, 2 * row.len())
+                    };
+                    out[at..at + bytes.len()].copy_from_slice(bytes);
+                }
+            });
+            return;
+        }
+        self.to_read_fbo(gl, false, lower);
+        unsafe {
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, (LFB_STRIDE / 2) as i32);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 2);
+            gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RGB,
+                glow::UNSIGNED_SHORT_5_6_5,
+                glow::PixelPackData::Slice(Some(out)),
+            );
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
+    /// The depth buffer so far at the Glide screen's size (the bottom row first if `lower`) as
+    /// the depth buffer keeps it (floats 0..1, rows of the screen's width), to `f`: now, or a
+    /// picture late when the game allows it (`GlideExt::late_depth`, `depth_late`).
+    fn depth(&mut self, gl: &glow::Context, lower: bool, f: impl FnOnce(&[f32])) {
+        let late = crate::game::game().glide().is_some_and(|x| x.late_depth());
+        if late {
+            return self.depth_late(gl, lower, f);
+        }
+        self.to_read_fbo(gl, true, lower);
+        let (w, h) = self.res;
+        let mut z = vec![0f32; (w * h) as usize];
+        unsafe {
+            // SAFETY: the floats as bytes, filled by the read
+            let bytes = std::slice::from_raw_parts_mut(z.as_mut_ptr() as *mut u8, 4 * z.len());
             gl.read_pixels(
                 0,
                 0,
@@ -2249,63 +2437,93 @@ impl Glide {
                 h as i32,
                 glow::DEPTH_COMPONENT,
                 glow::FLOAT,
-                glow::PixelPackData::Slice(Some(&mut raw)),
+                glow::PixelPackData::Slice(Some(bytes)),
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
-        let d: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let w_buffer = matches!(self.state.depth_mode, 2 | 4);
-        let mut out = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            out.extend(
-                d[((h - 1 - y) * w) as usize..][..w as usize]
-                    .iter()
-                    .map(|&v| {
-                        // z as drawn (ooz / 65535); w turned round as `buffer_clear` does (an
-                        // approximation: Glide keeps w as a 4.12 float)
-                        let v = if w_buffer { 1.0 - v } else { v };
-                        (v.clamp(0.0, 1.0) * 65535.0).round() as u16
-                    }),
+        f(&z);
+    }
+
+    /// As `depth`, a picture late: this picture's read goes into a pixel buffer, `f` gets the
+    /// last picture's (done by now) mapped. Waiting for the GPU at each read was about a fifth
+    /// of a race in Motorhead; a light's visibility a picture late is not seen. The first read
+    /// (or one of another size) waits for its own. (Read as 16-bit values, the driver converted
+    /// them and the read waited all the same.)
+    fn depth_late(&mut self, gl: &glow::Context, lower: bool, f: impl FnOnce(&[f32])) {
+        self.to_read_fbo(gl, true, lower);
+        let (w, h) = self.res;
+        let key = (w, h, lower);
+        let len = (w * h * 4) as i32;
+        let l = self.local(gl);
+        let k = l.depth_last.map_or(0, |j| j ^ 1);
+        unsafe {
+            let r = l.depth_reads[k].get_or_insert_with(|| DepthRead {
+                pbo: gl.create_buffer().expect("GL buffer"),
+                key: (0, 0, false),
+                fence: None,
+            });
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(r.pbo));
+            if r.key != key {
+                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len, glow::STREAM_READ);
+                r.key = key;
+            }
+            if let Some(f) = r.fence.take() {
+                gl.delete_sync(f);
+            }
+            gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::DEPTH_COMPONENT,
+                glow::FLOAT,
+                glow::PixelPackData::BufferOffset(0),
             );
+            r.fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            let src = match l.depth_last {
+                Some(j) if l.depth_reads[j].as_ref().is_some_and(|r| r.key == key) => j,
+                _ => k,
+            };
+            l.depth_last = Some(k);
+            let r = l.depth_reads[src].as_mut().unwrap();
+            if let Some(f) = r.fence.take() {
+                gl.client_wait_sync(f, glow::SYNC_FLUSH_COMMANDS_BIT, i32::MAX);
+                gl.delete_sync(f);
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(r.pbo));
+            let p = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, len, glow::MAP_READ_BIT);
+            if !p.is_null() {
+                // (a mapped buffer is aligned for floats)
+                f(std::slice::from_raw_parts(p as *const f32, (w * h) as usize));
+                gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
         }
+    }
+
+    /// The depth buffer's z-buffer values (`depth`) at `points` of the Glide screen (from the
+    /// top left); None beside the screen.
+    fn depth_points(&mut self, gl: &glow::Context, points: &[(i64, i64)]) -> Vec<Option<u16>> {
+        let (w, h) = (self.res.0 as i64, self.res.1 as i64);
+        let w_buffer = matches!(self.state.depth_mode, 2 | 4);
+        let mut out = vec![None; points.len()];
+        self.depth(gl, false, |z| {
+            for (o, &(x, y)) in out.iter_mut().zip(points) {
+                if (0..w).contains(&x) && (0..h).contains(&y) {
+                    *o = Some(ooz(z[(y * w + x) as usize], w_buffer));
+                }
+            }
+        });
         out
     }
 
     /// The picture so far at the Glide screen's size, rows from the top, as 0xRRGGBB.
     fn read_screen(&mut self, gl: &glow::Context) -> Vec<u32> {
-        self.flush(gl);
-        self.resolve(gl);
-        // the view's rectangle brought down to the screen's size on the GPU (nearest pixel)
-        // and only that read back: reading the whole target (up to the window's size) and
-        // picking its pixels here was ~30% of a race in Motorhead, which reads the screen
-        // every picture
-        let th = self.target.1 as f32;
-        let ([vx, vy, vw, vh], _) = self.view_rect();
+        self.to_read_fbo(gl, false, false);
         let (w, h) = self.res;
-        let src = self.color_fbo(gl);
-        let dst = self.read_fbo(gl);
         let mut px = vec![0u8; (w * h * 4) as usize];
         unsafe {
-            gl.disable(glow::SCISSOR_TEST);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src));
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(dst));
-            // (GL rows from the bottom)
-            gl.blit_framebuffer(
-                vx.round() as i32,
-                (th - vy - vh).round() as i32,
-                (vx + vw).round() as i32,
-                (th - vy).round() as i32,
-                0,
-                0,
-                w as i32,
-                h as i32,
-                glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(dst));
             gl.read_pixels(
                 0,
                 0,
@@ -2319,7 +2537,7 @@ impl Glide {
         }
         let mut out = Vec::with_capacity((w * h) as usize);
         for y in 0..h {
-            let row = &px[((h - 1 - y) * w * 4) as usize..][..(w * 4) as usize];
+            let row = &px[(y * w * 4) as usize..][..(w * 4) as usize];
             out.extend(
                 row.chunks_exact(4)
                     .map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32),
@@ -2337,9 +2555,21 @@ impl Glide {
         (w, h): (u32, u32),
         rgba: &[u8],
     ) {
+        self.blit_holds_lfb = false;
+        self.draw_pixels_kept(gl, (x, y), (w, h), Some(rgba));
+    }
+
+    /// As `draw_pixels`; None: the pixels the blit texture holds already.
+    fn draw_pixels_kept(
+        &mut self,
+        gl: &glow::Context,
+        (x, y): (i32, i32),
+        (w, h): (u32, u32),
+        rgba: Option<&[u8]>,
+    ) {
         let rect = [x as f32, y as f32, w as f32, h as f32];
         let screen = [0, 0, self.res.0 as i32, self.res.1 as i32];
-        self.draw_image(gl, rect, (w, h), rgba, screen, false);
+        self.draw_image_kept(gl, rect, (w, h), rgba, screen, false);
     }
 
     /// RGBA pixels (`w` x `h`, rows from the top) stretched over `rect` (x, y from the top,
@@ -2349,9 +2579,24 @@ impl Glide {
     fn draw_image(
         &mut self,
         gl: &glow::Context,
+        rect: [f32; 4],
+        size: (u32, u32),
+        rgba: &[u8],
+        clip: [i32; 4],
+        blend: bool,
+    ) {
+        // (the blit texture no longer holds an LFB's pixels)
+        self.blit_holds_lfb = false;
+        self.draw_image_kept(gl, rect, size, Some(rgba), clip, blend);
+    }
+
+    /// As `draw_image`; `rgba` None: the pixels the blit texture holds already.
+    fn draw_image_kept(
+        &mut self,
+        gl: &glow::Context,
         [x, y, rw, rh]: [f32; 4],
         (w, h): (u32, u32),
-        rgba: &[u8],
+        rgba: Option<&[u8]>,
         clip: [i32; 4],
         blend: bool,
     ) {
@@ -2365,17 +2610,19 @@ impl Glide {
             self.scissor(gl, clip);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                w as i32,
-                h as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(rgba)),
-            );
+            if let Some(rgba) = rgba {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(rgba)),
+                );
+            }
             gl.use_program(Some(prog));
             gl.uniform_1_i32(super::gl::uniform(gl, prog, "img").as_ref(), 0);
             // over the whole target (the view's viewport would cut what lies beside it), the
@@ -2435,25 +2682,8 @@ impl Glide {
                     p.copy_from_slice(&untouched);
                 }
             }
-        } else if buffer == 2 {
-            let z = self.read_depth(gl);
-            for y in 0..h {
-                let row = if lower { h - 1 - y } else { y };
-                for x in 0..w {
-                    m.wr16(buf + row * LFB_STRIDE + 2 * x, z[(y * w + x) as usize]);
-                }
-            }
         } else {
-            let px = self.read_screen(gl);
-            for y in 0..h {
-                let row = if lower { h - 1 - y } else { y };
-                for x in 0..w {
-                    m.wr16(
-                        buf + row * LFB_STRIDE + 2 * x,
-                        to_565(px[(y * w + x) as usize]),
-                    );
-                }
-            }
+            self.read_back(gl, buffer == 2, buf, lower);
         }
         self.lfb = Some(Lfb {
             buf,
@@ -2476,6 +2706,42 @@ impl Glide {
             &*m.slice(l.buf + row * LFB_STRIDE, 2 * w as usize)
         };
         let px = |r: &[u8], x: usize| u16::from_le_bytes([r[2 * x], r[2 * x + 1]]);
+        // the same pixels as the last time: its bands again
+        let last = self.lfb_last.take();
+        let alike = last
+            .as_ref()
+            .is_some_and(|d| (d.mode, d.lower, d.res) == (l.mode, l.lower, (w, h)));
+        let (mut raw, last_bands) = last.map_or((Vec::new(), Vec::new()), |d| (d.raw, d.bands));
+        let row_bytes = 2 * w as usize;
+        let mut same = alike && raw.len() == row_bytes * h as usize;
+        raw.resize(row_bytes * h as usize, 0);
+        for y in 0..h {
+            let r = row_of(y);
+            let dst = &mut raw[y as usize * row_bytes..][..row_bytes];
+            if same && dst != r {
+                same = false;
+            }
+            if !same {
+                dst.copy_from_slice(r);
+            }
+        }
+        if same {
+            let one = last_bands.len() == 1;
+            for (at, size, rgba) in &last_bands {
+                // (the blit texture still holds the only band: not sent again)
+                let kept = one && self.blit_holds_lfb;
+                self.draw_pixels_kept(gl, *at, *size, (!kept).then_some(&rgba[..]));
+            }
+            self.blit_holds_lfb = one;
+            self.lfb_last = Some(LfbDrawn {
+                raw,
+                mode: l.mode,
+                lower: l.lower,
+                res: (w, h),
+                bands: last_bands,
+            });
+            return;
+        }
         // only what the game wrote is drawn, in bands of rows (a HUD: a few parts of the
         // screen, ~5000 pixels; the whole screen cost ~0.6 ms a picture, one rectangle around
         // them all ~0.25 ms)
@@ -2491,9 +2757,13 @@ impl Glide {
                 _ => bands.push((a, b, y, y + 1)),
             }
         }
-        let mut rgba = std::mem::take(&mut self.lfb_rgba);
+        // (the bands' buffers of the last time used again)
+        let mut spare: Vec<Vec<u8>> = last_bands.into_iter().map(|b| b.2).collect();
+        spare.push(std::mem::take(&mut self.lfb_rgba));
+        let mut drawn = Vec::with_capacity(bands.len());
         for (x0, x1, y0, y1) in bands {
             let bw = x1 - x0;
+            let mut rgba = spare.pop().unwrap_or_default();
             rgba.clear();
             rgba.resize(bw * (y1 - y0) as usize * 4, 0);
             for (i, y) in (y0..y1).enumerate() {
@@ -2506,9 +2776,19 @@ impl Glide {
                     }
                 }
             }
-            self.draw_pixels(gl, (x0 as i32, y0 as i32), (bw as u32, y1 - y0), &rgba);
+            let (at, size) = ((x0 as i32, y0 as i32), (bw as u32, y1 - y0));
+            self.draw_pixels_kept(gl, at, size, Some(&rgba));
+            drawn.push((at, size, rgba));
         }
-        self.lfb_rgba = rgba;
+        self.blit_holds_lfb = drawn.len() == 1;
+        self.lfb_rgba = spare.pop().unwrap_or_default();
+        self.lfb_last = Some(LfbDrawn {
+            raw,
+            mode: l.mode,
+            lower: l.lower,
+            res: (w, h),
+            bands: drawn,
+        });
     }
 
     /// Texels into the texture at TMU address `addr` (rows `rows` of its top level, or all).
@@ -2588,6 +2868,7 @@ impl Glide {
                         pending: None,
                         pal_stamp: 0,
                         once: false,
+                        average: None,
                     },
                 );
                 layer
@@ -2970,6 +3251,9 @@ fn sst_win_close(_: &mut Cpu) -> u32 {
         if let Some(mut b) = g.bloom.take() {
             b.delete(gl);
         }
+        if let Some(mut s) = g.smooth.take() {
+            s.delete(gl);
+        }
         if let Some(mut f) = g.fill.take() {
             f.delete(gl);
         }
@@ -2989,7 +3273,24 @@ fn sst_win_close(_: &mut Cpu) -> u32 {
     1
 }
 
+/// Drawing left out (`set_discard`).
+static DISCARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave out the game's drawing (clears, primitives, linear frame buffer writes, the swap)
+/// while its state and textures still go on as it sets them: a logic frame whose picture is
+/// drawn again afterwards (pictures between logic frames, GUIDE 8b).
+pub fn set_discard(on: bool) {
+    DISCARD.store(on, Ordering::Relaxed);
+}
+
+fn discarding() -> bool {
+    DISCARD.load(Ordering::Relaxed)
+}
+
 fn buffer_clear(c: &mut Cpu) -> u32 {
+    if discarding() {
+        return 0;
+    }
     let (color, depth) = (argb(arg(c, 0)), arg(c, 2) & 0xffff);
     with(|g, gl| {
         g.flush(gl);
@@ -3194,6 +3495,9 @@ fn lfb_unlock(_: &mut Cpu) -> u32 {
 /// grLfbWriteRegion(buffer, x, y, source format, w, h, stride, data): source formats 565 (0),
 /// 555 (1), 1555 (2), 888 (4), 8888 (5).
 fn lfb_write_region(c: &mut Cpu) -> u32 {
+    if discarding() {
+        return 1;
+    }
     let (x, y, fmt, w, h, stride, data) = (
         arg(c, 1),
         arg(c, 2),
@@ -3270,6 +3574,14 @@ fn lfb_read_region(c: &mut Cpu) -> u32 {
     .is_some() as u32
 }
 
+/// The depth buffer at `points` of the Glide screen (from the top left) as Glide's z-buffer
+/// keeps it (a picture late with `GlideExt::late_depth`); None beside the screen or without
+/// Glide. For a game's own test whether something is hidden (Motorhead: its lights' halos),
+/// cheaper than locking the whole depth buffer.
+pub fn depth_at(points: &[(i64, i64)]) -> Vec<Option<u16>> {
+    with(|g, gl| g.depth_points(gl, points)).unwrap_or_else(|| vec![None; points.len()])
+}
+
 /// grDrawPolygonVertexList(n, GrVertex[n]): a convex polygon, as a fan of triangles.
 fn draw_polygon_vertex_list(c: &mut Cpu) -> u32 {
     let (n, list) = (arg(c, 0), arg(c, 1));
@@ -3321,6 +3633,9 @@ fn fog_generate_exp(c: &mut Cpu) -> u32 {
 }
 
 fn buffer_swap(_: &mut Cpu) -> u32 {
+    if discarding() {
+        return 0;
+    }
     super::sample::start();
     let shown = with(|g, gl| {
         g.flush(gl);
@@ -3335,16 +3650,27 @@ fn buffer_swap(_: &mut Cpu) -> u32 {
         )
     });
     if let Some((tex, (w, h), gamma)) = shown {
+        let t0 = std::time::Instant::now();
         if let Some(x) = crate::game::game().glide() {
             x.before_shown();
         }
+        let t1 = std::time::Instant::now();
         super::window::show_texture(tex, w, h, gamma);
+        let handed = t1.elapsed();
+        super::stats::shown(t1 - t0, handed);
+        super::picture_log::picture(t1 - t0, handed);
         // the next frame follows the window
-        let (ww, wh) = super::display::render_size();
-        let a = aspect(Some(ww as f32 / wh.max(1) as f32));
-        with(|g, gl| g.resize(gl, a, wh));
+        refit();
     }
     0
+}
+
+/// Size the frame about to be drawn anew (`GlideExt::aspect` gives another answer now): else it
+/// keeps the size it got at the last swap. Only between frames.
+pub fn refit() {
+    let (ww, wh) = super::display::render_size();
+    let a = aspect(Some(ww as f32 / wh.max(1) as f32));
+    with(|g, gl| g.resize(gl, a, wh));
 }
 
 /// The coordinate space of the vertices that follow (None: screen pixels).
@@ -3367,6 +3693,62 @@ pub fn draw_image(rect: [f32; 4], size: (u32, u32), rgba: &[u8], (r0, r1): (i32,
         let w = g.res.0 as i32;
         g.draw_image(gl, rect, size, rgba, [-4 * w, r0, 5 * w, r1], true);
     });
+}
+
+/// Triangles of a port's own (GrVertex at guest addresses, three each), drawn as grDrawTriangle
+/// draws them: with the state the game set.
+pub fn draw_triangles(verts: &[u32]) {
+    with(|g, gl| {
+        for t in verts.chunks_exact(3) {
+            g.add(gl, glow::TRIANGLES, t);
+        }
+    });
+}
+
+/// Triangles of a port's own (GrVertex at guest addresses, three each) in their iterated
+/// colour, blended over the picture by their iterated alpha: no texture, no chroma key, no
+/// alpha test, depth tested as the game set it but not written (drawn over triangles of the
+/// same depth, they show where those did). The game's state is put back after them.
+pub fn draw_blended(verts: &[u32]) {
+    with(|g, gl| {
+        let (cc, ac, tex, test, zero) = (g.cc, g.ac, g.tex, g.alpha_test, g.tex_alpha_zero);
+        let state = g.state;
+        g.set(gl, |s| {
+            s.blend = (1, 5);
+            s.chroma = false;
+            s.depth_mask = false;
+        });
+        // colour and alpha: LOCAL, NONE, LOCAL_ITERATED, OTHER_ITERATED
+        (g.cc, g.ac) = ([1, 0, 0, 0, 0], [1, 0, 0, 0, 0]);
+        (g.tex, g.alpha_test, g.tex_alpha_zero) = (None, (7, 0), false);
+        for t in verts.chunks_exact(3) {
+            g.add(gl, glow::TRIANGLES, t);
+        }
+        (g.cc, g.ac, g.tex, g.alpha_test, g.tex_alpha_zero) = (cc, ac, tex, test, zero);
+        g.set(gl, |s| *s = state);
+    });
+}
+
+/// The average colour (rgb 0..1) of the texture drawn with now (grTexSource), of its top
+/// level as last downloaded; keyed texels left out.
+pub fn texture_average() -> Option<[f32; 3]> {
+    with(|g, _| {
+        let t = g.textures.get_mut(&g.tex?)?;
+        if t.average.is_none() {
+            // premultiplied by the coverage: rgb * cover, cover
+            let px = t.staged.get(..(t.w * t.h * 4) as usize)?;
+            let mut sum = [0u64; 4];
+            for p in px.chunks_exact(4) {
+                for k in 0..4 {
+                    sum[k] += p[k] as u64;
+                }
+            }
+            t.average =
+                (sum[3] > 0).then(|| std::array::from_fn(|k| sum[k] as f32 / sum[3] as f32));
+        }
+        t.average
+    })
+    .flatten()
 }
 
 /// How often the frame was made anew (a new size or aspect): it starts black, so what a game
@@ -3466,6 +3848,51 @@ pub fn fill_holes() {
         g.fill
             .get_or_insert_with(|| super::fill::Fill::new(gl))
             .run(gl, out, mask, target, clip);
+    });
+}
+
+/// Whether a background of tiles is to be filtered as one picture (`smooth_tiles`): the textures
+/// are filtered though the game does not ask for it.
+pub fn filters_all() -> bool {
+    FILTER.load(Ordering::Relaxed) != 0
+        && crate::game::game().glide().is_some_and(|x| x.filter_all())
+}
+
+/// What follows is a background of tiles, drawn point sampled for `smooth_tiles` (or no longer).
+pub fn tiles(on: bool) {
+    with(|g, gl| {
+        if g.tiles != on {
+            g.flush(gl);
+            g.tiles = on;
+        }
+    });
+}
+
+/// The background of tiles is drawn (nothing over it yet): filtered across the tiles' edges
+/// (`smooth.rs`). Its texels are `texel` units of the vertices' space large, on a grid through
+/// its origin; the picture is moved by `shift` (those units, less than a texel).
+pub fn smooth_tiles(texel: f32, shift: (f32, f32)) {
+    with(|g, gl| {
+        g.flush(gl);
+        let [x0, y0, x1, y1] = g.clip_box(g.state.clip);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let th = g.target.1;
+        let clip = [x0, th as i32 - y1, x1 - x0, y1 - y0];
+        let ([vx, vy, vw, vh], _) = g.view_rect();
+        let (kx, ky) = (vw / g.space.0 as f32, vh / g.space.1 as f32);
+        // (GL counts y from the bottom)
+        let grid = super::smooth::Grid {
+            origin: (vx, th as f32 - vy - vh + (g.space.1 as f32 % texel) * ky),
+            texel: (texel * kx, texel * ky),
+            shift: (shift.0 * kx, -shift.1 * ky),
+        };
+        let out = g.draw_fbo(gl);
+        let target = g.target;
+        g.smooth
+            .get_or_insert_with(|| super::smooth::Smooth::new(gl))
+            .run(gl, out, target, clip, &grid);
     });
 }
 

@@ -5,6 +5,7 @@
 //!
 //! A game crate describes itself with `game::Game` and calls `run`.
 
+pub mod cdrom;
 pub mod game;
 pub mod iscab;
 pub mod iso;
@@ -13,7 +14,10 @@ pub mod music;
 pub mod platform;
 pub mod run;
 pub mod setup;
+pub mod spawn;
 pub mod splash;
 
-pub use game::{After, Cheat, DialogExt, Game, GlideExt, Identity, Menu, PadStart};
+pub use game::{
+    After, Cheat, DialogExt, Game, GlideExt, Identity, Menu, MenuBar, PadStart, Palette,
+};
 pub use run::run;

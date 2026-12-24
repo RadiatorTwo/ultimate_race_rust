@@ -61,6 +61,16 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// A line's name and value, as written (`name = value`): spaces belonging to them are kept
+/// (Pandemonium 2 saves its games as "Game1 ", with a space: cut off, they were not found again
+/// after a restart). Written by hand without spaces around the `=` too.
+fn name_and_value(line: &str) -> Option<(&str, &str)> {
+    line.split_once(" = ").or_else(|| {
+        line.split_once('=')
+            .map(|(name, v)| (name.trim(), v.trim()))
+    })
+}
+
 impl Registry {
     fn load(&mut self) {
         // what the installer wrote into the game's key (Future Cop: the renderer, Glide)
@@ -68,59 +78,50 @@ impl Registry {
         for (name, v) in crate::game::id().registry_seed {
             k.insert(name.to_string(), (REG_SZ, format!("{v}\0").into_bytes()));
         }
-        self.load_from(&game_dir());
+        if let Ok(text) = std::fs::read_to_string(game_dir().join(FILE)) {
+            self.read(&text);
+        }
     }
 
-    fn load_from(&mut self, dir: &Path) {
-        if let Ok(text) = std::fs::read_to_string(dir.join(FILE)) {
-            let mut cur = None;
-            for line in text.lines().map(str::trim) {
-                if let Some(p) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                    self.key_mut(p);
-                    cur = Some(p.to_string());
-                } else if let (Some(k), Some((name, v))) = (&cur, line.split_once('=')) {
-                    let (name, v) = (name.trim(), v.trim());
-                    let val = if let Some(d) = v.strip_prefix("dword:") {
-                        (
-                            REG_DWORD,
-                            u32::from_str_radix(d, 16)
-                                .unwrap_or(0)
-                                .to_le_bytes()
-                                .to_vec(),
-                        )
-                    } else if let Some(s) = v.strip_prefix("sz:") {
-                        let mut b: Vec<u8> = s.chars().map(|c| c as u8).collect();
-                        b.push(0);
-                        (REG_SZ, b)
-                    } else if let Some((t, d)) = v
-                        .split_once(":")
-                        .and_then(|(t, d)| Some((t.strip_prefix("hex")?, d)))
-                    {
-                        (t.trim_matches(['(', ')']).parse().unwrap_or(3), unhex(d))
-                    } else {
-                        continue;
-                    };
-                    let k = k.clone();
-                    self.key_mut(&k).insert(name.to_string(), val);
-                }
+    /// The keys and values written in `text` (`Registry::text`).
+    fn read(&mut self, text: &str) {
+        let mut cur = None;
+        for line in text.lines() {
+            if let Some(p) = line
+                .trim()
+                .strip_prefix('[')
+                .and_then(|l| l.strip_suffix(']'))
+            {
+                self.key_mut(p);
+                cur = Some(p.to_string());
+            } else if let (Some(k), Some((name, v))) = (&cur, name_and_value(line)) {
+                let val = if let Some(d) = v.strip_prefix("dword:") {
+                    (
+                        REG_DWORD,
+                        u32::from_str_radix(d, 16)
+                            .unwrap_or(0)
+                            .to_le_bytes()
+                            .to_vec(),
+                    )
+                } else if let Some(s) = v.strip_prefix("sz:") {
+                    let mut b: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                    b.push(0);
+                    (REG_SZ, b)
+                } else if let Some((t, d)) = v
+                    .split_once(":")
+                    .and_then(|(t, d)| Some((t.strip_prefix("hex")?, d)))
+                {
+                    (t.trim_matches(['(', ')']).parse().unwrap_or(3), unhex(d))
+                } else {
+                    continue;
+                };
+                let k = k.clone();
+                self.key_mut(&k).insert(name.to_string(), val);
             }
         }
     }
 
-    fn save(&self) {
-        if let Err(e) = self.save_in(&game_dir()) {
-            log!("warn: cannot save {FILE}: {e}");
-        }
-    }
-
-    /// Written as a whole into a file of its own first, then put in place: a process killed
-    /// while writing leaves the last file whole.
-    fn save_in(&self, dir: &Path) -> std::io::Result<()> {
-        let tmp = dir.join(format!("{FILE}.new"));
-        std::fs::write(&tmp, self.text())?;
-        std::fs::rename(&tmp, dir.join(FILE))
-    }
-
+    /// The whole registry as `registry.txt` has it.
     fn text(&self) -> String {
         let mut out = String::new();
         for (k, vals) in &self.keys {
@@ -154,21 +155,18 @@ impl Registry {
         out
     }
 
-    /// Set a value (the name as written first is kept); false when it had that type and data
-    /// already.
-    fn set(&mut self, path: &str, name: &str, t: u32, data: Vec<u8>) -> bool {
-        let key = self.key_mut(path);
-        let existing = key
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(name))
-            .cloned()
-            .unwrap_or_else(|| name.to_string());
-        let new = (t, data);
-        if key.get(&existing) == Some(&new) {
-            return false;
+    fn save(&self) {
+        if let Err(e) = self.save_in(&game_dir()) {
+            log!("warn: cannot save {FILE}: {e}");
         }
-        key.insert(existing, new);
-        true
+    }
+
+    /// Written as a whole into a file of its own first, then put in place: a process killed
+    /// while writing leaves the last file whole.
+    fn save_in(&self, dir: &Path) -> std::io::Result<()> {
+        let tmp = dir.join(format!("{FILE}.new"));
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(&tmp, dir.join(FILE))
     }
 
     fn find(&self, path: &str) -> Option<&String> {
@@ -250,7 +248,13 @@ pub fn set_value(sub: &str, name: &str, t: u32, data: &[u8]) {
 /// registry file: what the game keeps under another key than the port's.
 pub fn set_value_at(path: &str, name: &str, t: u32, data: &[u8]) {
     let mut r = reg();
-    r.set(path, name, t, data.to_vec());
+    let key = r.key_mut(path);
+    let existing = key
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(name))
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    key.insert(existing, (t, data.to_vec()));
     r.save();
 }
 
@@ -305,9 +309,6 @@ fn reg_create_key_ex(c: &mut Cpu) -> u32 {
         log!("reg: create {p}");
     }
     r.key_mut(&p);
-    if !existed {
-        r.save();
-    }
     let k = r.open_key(p);
     mem().wr32(out, k);
     if disp != 0 {
@@ -326,11 +327,7 @@ fn reg_create_key(c: &mut Cpu) -> u32 {
     if trace() {
         log!("reg: create {p}");
     }
-    let existed = r.exists(&p);
     r.key_mut(&p);
-    if !existed {
-        r.save();
-    }
     let k = r.open_key(p);
     mem().wr32(out, k);
     OK
@@ -368,7 +365,8 @@ fn reg_delete_key(c: &mut Cpu) -> u32 {
 }
 
 fn reg_close_key(c: &mut Cpu) -> u32 {
-    reg().open.remove(&arg(c, 0));
+    let mut r = reg();
+    r.open.remove(&arg(c, 0));
     OK
 }
 
@@ -421,9 +419,16 @@ fn reg_set_value_ex(c: &mut Cpu) -> u32 {
     if trace() {
         log!("reg: set {p} {name} = {t} {d:?}");
     }
+    let key = r.key_mut(&p);
+    let existing = key
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(&name))
+        .cloned()
+        .unwrap_or(name);
+    let old = key.insert(existing, (t, d.clone()));
     // on the disk at once, as Windows keeps it: what the game saves (Ultim@te Race Pro: its
     // best times after each race) stays when the process ends without ExitProcess
-    if r.set(&p, &name, t, d) {
+    if old != Some((t, d)) {
         r.save();
     }
     OK
@@ -463,32 +468,44 @@ mod tests {
             loaded: true,
             keys: BTreeMap::new(),
             open: BTreeMap::new(),
-            next: 0x1000,
+            next: 0,
         }
     }
 
-    /// A value set is a change only when its type or data differ (the name's case as first
-    /// written stays), and the file read back holds every value as it was set.
     #[test]
-    fn registry_set_and_file() {
-        let key = r"HKEY_LOCAL_MACHINE\Software\Test";
-        let mut r = empty();
-        let scores = vec![0x46, 0x31, 0x43, 0, 0, 0, 0x78, 0xda, 0x5c];
-        assert!(r.set(key, "HSZBuffer", 7, scores.clone()));
-        assert!(!r.set(key, "hszbuffer", 7, scores.clone()));
-        assert!(r.set(key, "HSZBUFFER", 3, scores.clone()));
-        assert!(r.set(key, "Count", REG_DWORD, 5u32.to_le_bytes().to_vec()));
-        assert!(r.set(key, "Name", REG_SZ, b"Player\0".to_vec()));
+    fn names_and_texts_keep_their_spaces() {
+        let mut a = empty();
+        let key = a.key_mut(r"HKEY_CURRENT_USER\Software\Game");
+        key.insert("Game1 ".into(), (3, vec![1, 2, 0xff]));
+        key.insert("Name".into(), (REG_SZ, b"a = b \0".to_vec()));
+        key.insert("Empty".into(), (REG_SZ, vec![0]));
+        key.insert("Volume".into(), (REG_DWORD, vec![7, 0, 0, 0]));
+        let mut b = empty();
+        b.read(&a.text());
+        assert_eq!(a.keys, b.keys);
+    }
 
+    /// The file is replaced as a whole, nothing of the writing is left beside it.
+    #[test]
+    fn file_replaced_whole() {
         let dir = std::env::temp_dir().join(format!("advapi32_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        r.save_in(&dir).unwrap();
-        assert!(!dir.join(format!("{FILE}.new")).exists());
-        let mut back = empty();
-        back.load_from(&dir);
-        assert_eq!(back.keys, r.keys);
-        assert_eq!(back.keys[key]["HSZBuffer"], (3, scores));
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = empty();
+        for v in [1, 2] {
+            a.key_mut("K").insert("Volume".into(), (REG_DWORD, vec![v, 0, 0, 0]));
+            a.save_in(&dir).unwrap();
+            let mut b = empty();
+            b.read(&std::fs::read_to_string(dir.join(FILE)).unwrap());
+            assert_eq!(a.keys, b.keys);
+            assert!(!dir.join(format!("{FILE}.new")).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lines_by_hand() {
+        let mut a = empty();
+        a.read("[K]\r\nVolume=dword:00000010\r\n");
+        assert_eq!(a.keys["K"]["Volume"], (REG_DWORD, vec![16, 0, 0, 0]));
     }
 }

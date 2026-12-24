@@ -13,6 +13,7 @@ pub mod bloom;
 pub mod cdaudio;
 pub mod cheats;
 pub mod cinepak;
+pub mod d3d;
 pub mod ddraw;
 pub mod dialog;
 pub mod dinput;
@@ -23,6 +24,7 @@ pub mod dsound;
 #[cfg(windows)]
 pub mod dualsense;
 pub mod fill;
+pub mod force_feedback;
 pub mod frame_limit;
 pub mod gdi32;
 pub mod gl;
@@ -32,21 +34,28 @@ pub mod input_clock;
 pub mod kernel32;
 pub mod menu;
 pub mod menupad;
+pub mod miles;
 pub mod misc;
 pub mod mmio;
 pub mod module;
 pub mod options;
+pub mod picture_log;
 pub mod pvr;
 pub mod record;
 pub mod sample;
 pub mod savestate;
 pub mod setting;
 pub mod sgl;
+pub mod smooth;
 pub mod stats;
+pub mod sysinfo;
 pub mod text;
 pub mod tween;
 pub mod user32;
+pub mod vblank;
 pub mod waveout;
+pub mod wheel;
+pub mod wheel_force;
 pub mod window;
 
 use recomp::image::Image;
@@ -232,13 +241,50 @@ impl Heap {
     }
 }
 
+/// Held while guest memory is changed by host code without the turn, and by a picture between
+/// logic frames from keeping the memory to putting it back.
+static MEMORY: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// This thread holds `MEMORY`.
+    static MEMORY_MINE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `MEMORY`, held until dropped.
+pub struct MemoryHeld(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for MemoryHeld {
+    fn drop(&mut self) {
+        MEMORY_MINE.set(false);
+    }
+}
+
+/// Hold guest memory for this thread: from keeping it to putting it back (`tween::Statics`),
+/// and around changes an import makes to it. An import runs without the turn, so another
+/// thread's could change memory in the middle of a picture, and the putting back undid it:
+/// Pandemonium's loading thread reads a level with one ReadFile while the map is drawn, and
+/// the level came out broken. None: this thread holds it already. Nothing that waits for
+/// another thread may run while it is held.
+pub fn hold_memory() -> Option<MemoryHeld> {
+    if MEMORY_MINE.get() {
+        return None;
+    }
+    let g = lock(&MEMORY);
+    MEMORY_MINE.set(true);
+    Some(MemoryHeld(g))
+}
+
 /// Zeroed guest memory, 16-byte aligned; 0 when the arena is full.
 pub fn alloc(size: u32) -> u32 {
     alloc_aligned(size, 16)
 }
 
 pub fn alloc_aligned(size: u32, align: u32) -> u32 {
-    let p = lock(&HEAP).alloc(size, align);
+    let _memory = hold_memory();
+    let mut h = lock(&HEAP);
+    keep_before_change(&h);
+    let p = h.alloc(size, align);
+    drop(h);
     if p != 0 {
         mem().slice(p, size as usize).fill(0);
     }
@@ -370,6 +416,45 @@ impl MemoryCopy {
     }
 }
 
+/// The heap's arena as far as it is used (start, top): what a picture between logic frames
+/// puts back besides the game's static data (`tween::Statics`).
+pub fn heap_range() -> (u32, u32) {
+    (ARENA_LO, lock(&HEAP).top)
+}
+
+/// The heap's bookkeeping as it was before its first change since `heap_keep(true)` (None:
+/// unchanged), and whether it is being kept.
+static HEAP_KEPT: Mutex<(bool, Option<Heap>)> = Mutex::new((false, None));
+
+fn keep_before_change(h: &Heap) {
+    let mut k = lock(&HEAP_KEPT);
+    if k.0 && k.1.is_none() {
+        k.1 = Some(h.clone());
+    }
+}
+
+/// Keep the heap's bookkeeping (`on`), then put it back as it was (`!on`): a picture between
+/// logic frames puts back the memory it changed (`tween::Statics` over `heap_range`), so a
+/// block it took or gave back must be given back or taken again too. Copied only at the first
+/// change. Returns whether there was one.
+pub fn heap_keep(on: bool) -> bool {
+    let mut k = lock(&HEAP_KEPT);
+    if on {
+        *k = (true, None);
+        return false;
+    }
+    k.0 = false;
+    let Some(old) = k.1.take() else {
+        return false;
+    };
+    let mut h = lock(&HEAP);
+    // (the arena stays mapped as far as it is now)
+    let mapped = h.mapped.max(old.mapped);
+    *h = old;
+    h.mapped = mapped;
+    true
+}
+
 /// For a savestate's fingerprint: the heap's blocks.
 pub fn heap_blocks() -> Vec<(u32, u32)> {
     lock(&HEAP).used.iter().map(|(&a, &s)| (a, s)).collect()
@@ -377,7 +462,9 @@ pub fn heap_blocks() -> Vec<(u32, u32)> {
 
 /// Free a block from `alloc`; anything else is ignored (returns false).
 pub fn free(p: u32) -> bool {
+    let _memory = hold_memory();
     let mut h = lock(&HEAP);
+    keep_before_change(&h);
     match h.used.remove(&p) {
         Some(s) => {
             h.put_free(p, s);
@@ -404,6 +491,7 @@ pub fn realloc(p: u32, size: u32) -> u32 {
     if old >= size {
         return p;
     }
+    let _memory = hold_memory();
     let q = alloc(size);
     if q != 0 {
         mem()
@@ -843,6 +931,13 @@ pub fn set_last_error(e: u32) {
 
 /// Call guest code at `addr` with 32-bit arguments (cdecl or stdcall); returns eax.
 pub fn guest_call(c: &mut Cpu, addr: u32, args: &[u32]) -> u32 {
+    // the turn first: the arguments go onto the thread's stack, which for a new thread lies in
+    // the heap, and a picture between logic frames puts that back (Pandemonium's loading thread
+    // got 0 for its buffer)
+    let took = !HELD.get();
+    if took {
+        turn_take();
+    }
     let m = mem();
     let esp = c.r[ESP];
     for &a in args.iter().rev() {
@@ -851,10 +946,6 @@ pub fn guest_call(c: &mut Cpu, addr: u32, args: &[u32]) -> u32 {
     }
     c.r[ESP] -= 4;
     m.wr32(c.r[ESP], RET_MAGIC);
-    let took = !HELD.get();
-    if took {
-        turn_take();
-    }
     rt::run(c, addr);
     if took {
         turn_give();
@@ -1014,8 +1105,16 @@ fn report_fault(kind: &str, a: usize, pc: usize) {
         // the guest instruction itself, when the compiler kept the places (`--sample`)
         let insn =
             recomp::jit::guest_at(pc).map_or(String::new(), |g| format!(", instruction {g:#x}"));
+        // a fault in our own code (a hook) is no recompiled function's, whatever lies below it
+        #[cfg(windows)]
+        let host = format!(
+            ", host code {}",
+            sample::module_of(pc, &mut std::collections::HashMap::new())
+        );
+        #[cfg(not(windows))]
+        let host = format!(", host code {pc:#x}");
         log!(
-            "fatal: guest memory {kind} at {:#x} in the function at {}{insn} (last import call returned to {:#x})",
+            "fatal: guest memory {kind} at {:#x} in the function at {}{insn} (last import call returned to {:#x}{host})",
             a - base,
             func.map_or("?".into(), recomp::image::named),
             LAST_CALL.load(std::sync::atomic::Ordering::Relaxed)
@@ -1126,6 +1225,7 @@ fn init_tib(tib: u32, lo: u32, hi: u32) {
 /// timing, and so did every block after them (Future Cop's savestate heap check failed at
 /// random).
 pub fn thread_stack() -> (u32, u32) {
+    let _memory = hold_memory();
     let tib = alloc(0x1000);
     let lo = alloc_aligned(1 << 20, 0x1000);
     let hi = lo + (1 << 20);
@@ -1280,6 +1380,7 @@ pub(crate) fn find_import(dll: &str, name: &str) -> Option<&'static Import> {
         ],
         "OLE32.DLL" => &[dshow::IMPORTS, misc::IMPORTS],
         "DINPUT.DLL" => &[dinput::IMPORTS],
+        "MSS32.DLL" => &[miles::IMPORTS],
         "AVIFIL32.DLL" | "MSVFW32.DLL" => &[avi::IMPORTS, misc::IMPORTS],
         _ => &[misc::IMPORTS],
     };
@@ -1338,6 +1439,7 @@ fn bind_imports(img: &Image, missing: &mut Vec<String>) {
 /// address space, bind their imports, run the DLLs' DllMain and then the EXE on this thread
 /// (which needs a large stack: guest calls nest on it). Returns the exit code.
 pub fn run_game(img: &Image, dlls: &[Image], game_dir: PathBuf) -> u32 {
+    sysinfo::start(&game_dir);
     let _ = GAME_DIR.set(game_dir);
     reserve_memory();
     let m = mem();
@@ -1569,4 +1671,29 @@ pub fn load_string(base: u32, id: u32) -> Option<String> {
     }
     let units: Vec<u16> = (0..n).map(|k| m.rd16(at + 2 + 2 * k)).collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// Another thread's change waits until the picture has put the memory back; the holder's
+    /// own changes go on.
+    #[test]
+    fn held_memory_keeps_others_out() {
+        let held = hold_memory();
+        assert!(held.is_some());
+        assert!(hold_memory().is_none(), "held by this thread already");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let _memory = hold_memory();
+            tx.send(()).unwrap();
+        });
+        let wait = std::time::Duration::from_millis(50);
+        assert!(rx.recv_timeout(wait).is_err(), "the other thread got in");
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        other.join().unwrap();
+        assert!(hold_memory().is_some());
+    }
 }

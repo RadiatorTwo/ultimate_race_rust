@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 pub struct Identity {
     /// shown in the window's and the splash's title: "Future Cop: L.A.P.D."
     pub title: &'static str,
+    /// the port's version, for the log ("system:" lines): `env!("CARGO_PKG_VERSION")`
+    pub version: &'static str,
     /// the EXE's file name: "FCopLAPD.exe"
     pub exe: &'static str,
     /// the known versions of the EXE (SHA-256, map); the first is the reference version
@@ -59,6 +61,69 @@ pub enum PadStart {
     Escape,
     Enter,
     Nothing,
+}
+
+/// Whether the window shows the game's menu bar (`Game::menu_bar`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MenuBar {
+    /// not shown: the game draws its own screens (an MFC frame's menu)
+    Hidden,
+    /// shown as an overlay menu while the game has one set (its pause), its menus as pages;
+    /// Escape, the pad's B and Start choose `back` (none: the menu stays). The commands in
+    /// `hidden` are left out (a dialog that does not work here, replaced by the port's menu).
+    Shown {
+        back: Option<u32>,
+        hidden: &'static [u32],
+    },
+}
+
+/// The colours of our overlays (the game's dialogs, the settings menu, its menu bar), ARGB: a
+/// port gives its game's (`Game::palette`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Palette {
+    /// over the game around a menu
+    pub dim: u32,
+    pub panel: u32,
+    pub caption: u32,
+    pub edge: u32,
+    pub edge_hi: u32,
+    /// buttons and rows: at rest, under the mouse or chosen, pressed
+    pub face: u32,
+    pub face_hot: u32,
+    pub face_down: u32,
+    /// behind text fields and lists
+    pub well: u32,
+    pub text: u32,
+    pub text_off: u32,
+    /// check marks, arrows, "Press..."
+    pub mark: u32,
+    /// selected text and list rows
+    pub select: u32,
+    /// the gamepad's focus frame
+    pub focus: u32,
+    /// a shadow one pixel right and down of each text (0: none)
+    pub shadow: u32,
+}
+
+impl Palette {
+    /// Dark blue panels, light blue outlines, pale text.
+    pub const BLUE: Palette = Palette {
+        dim: 0x8000_0000,
+        panel: 0xf00a_1440,
+        caption: 0xff1c_3c9c,
+        edge: 0xff3c_64d2,
+        edge_hi: 0xff6a_9cff,
+        face: 0xff0c_1e5a,
+        face_hot: 0xff1a_3a9a,
+        face_down: 0xff2e_58c8,
+        well: 0xff05_0a28,
+        text: 0xffe8_f0ff,
+        text_off: 0xff8a_9aca,
+        mark: 0xff7f_d0ff,
+        select: 0xff2e_58c8,
+        focus: 0xffff_d040,
+        shadow: 0,
+    };
 }
 
 /// A game's own behaviour on top of the platform layer. Addresses are in the version that
@@ -132,7 +197,8 @@ pub trait Game: Sync {
 
     /// The axes winmm joystick `n` (pad n) reports to joyGetPosEx: X Y Z R U V, -1...1, 0 the
     /// centre. Default `dinput::joystick_axes`: left stick X/Y, triggers on Z, right stick R/U
-    /// (POD: the triggers as gas and brake on Y).
+    /// (POD: the triggers as gas and brake on Y). `Pad::stick` is raw: a game's own axes take
+    /// the dead zone off with `dinput::out_of_dead_zone`.
     fn joystick_axes(&self, _n: u32, pad: &crate::platform::dinput::Pad) -> [f32; 6] {
         crate::platform::dinput::joystick_axes(pad)
     }
@@ -144,10 +210,30 @@ pub trait Game: Sync {
         &[]
     }
 
+    /// Every connected pad works the game's pads together, as one: for a game without a second
+    /// player at one screen (no split screen, no coop). Then a second "gamepad" that is none (a
+    /// Steam or HID device, the same pad seen twice) cannot take the real pad's place. A pad
+    /// chosen for a player in the port's menu still is that player's only pad. Otherwise the
+    /// game's pad i is the i-th connected pad.
+    fn pads_as_one(&self) -> bool {
+        false
+    }
+
     /// What the pad's Start is now: Escape (a game's pause), Enter (its menus) or nothing
     /// (while it waits for a control to assign, so Start can be assigned too).
     fn pad_start(&self) -> PadStart {
         PadStart::Escape
+    }
+
+    /// The colours of our overlays: the game's dialogs, the settings menu (F10), the menu bar.
+    fn palette(&self) -> Palette {
+        Palette::BLUE
+    }
+
+    /// Whether the window shows the menu bar the game sets on it (SetMenu): a game that pauses
+    /// into a window with a menu bar (Pandemonium) needs it, the player has no other way on.
+    fn menu_bar(&self) -> MenuBar {
+        MenuBar::Hidden
     }
 
     /// Whether a video plays (the pad's A is Space then: skips it).
@@ -165,6 +251,12 @@ pub trait Game: Sync {
     /// "F12", "F10", "Pause"...; "" for none). The game does not see it: pick one it does not use.
     fn fps_key(&self) -> &'static str {
         "F12"
+    }
+
+    /// Where the game is now, for the log's speed lines ("perf:", every 10 s): "level",
+    /// "menu"...; "" unknown. Asked at every picture: keep it cheap.
+    fn place(&self) -> &'static str {
+        ""
     }
 
     /// Pictures of the pad's controls for binding rows (`options::pad_names`): PNG atlases,
@@ -186,6 +278,10 @@ pub trait Game: Sync {
     fn options_key(&self) -> &'static str {
         "F10"
     }
+
+    /// A Direct3D picture is finished and about to be shown (Flip): a port that paces its
+    /// pictures waits here, as a Glide game in `GlideExt::before_shown`.
+    fn before_flip(&self) {}
 
     /// Debug commands by name in `--input` ("30000:win") and on Shift+F<n>.
     fn cheats(&self) -> &'static [Cheat] {
@@ -296,6 +392,12 @@ pub trait GlideExt: Sync {
     fn once(&self, _key: u64) -> bool {
         false
     }
+
+    /// The game never asks for filtered textures (no grTexFilterMode, or always point sampled):
+    /// the settings menu's "Textures" filters all of them, except at "Original".
+    fn filter_all(&self) -> bool {
+        false
+    }
     /// The gamma a frame is shown with, from the game's.
     fn gamma(&self, game: f32) -> f32 {
         game
@@ -305,10 +407,18 @@ pub trait GlideExt: Sync {
     /// showing, a picture that took longer to draw came late: Recoil's moving tank lagged
     /// behind on every logic frame's picture and jumped ahead on the next).
     fn before_shown(&self) {}
-    /// A vertex's place on the screen (x, y as the game gave them, its oow): a better one, or
+    /// The depth buffer may be read a picture late (`grLfbLock` of the depth buffer,
+    /// `glide::depth_at`): the read goes into a pixel buffer and is taken a picture later,
+    /// without waiting for the GPU (a fifth of a race in Motorhead, which reads it to see
+    /// whether its lights are hidden). Only where a picture late is not seen: never for what
+    /// the game's logic decides by it.
+    fn late_depth(&self) -> bool {
+        false
+    }
+    /// A vertex's place on the screen (its address, x, y as the game gave them, its oow): a better one, or
     /// None to keep it. A game that rounds its vertices to whole pixels gives them back with
     /// their fraction here (rust_pod_gold `subpixel.rs`), so its polygons no longer wobble.
-    fn vertex(&self, _x: f32, _y: f32, _oow: f32) -> Option<(f32, f32)> {
+    fn vertex(&self, _v: u32, _x: f32, _y: f32, _oow: f32) -> Option<(f32, f32)> {
         None
     }
 }

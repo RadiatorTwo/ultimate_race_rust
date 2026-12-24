@@ -1352,7 +1352,10 @@ fn signalled(g: &mut Objects, h: u32, take: bool) -> bool {
         // thread that releases and at once takes again kept it: POD's game thread its render
         // lock, the sound thread then waited up to 90 ms for it and the sound had gaps.)
         Some(Obj::Semaphore { count, waiting, .. }) => {
-            let ahead = waiting.iter().position(|&t| t == me).unwrap_or(waiting.len());
+            let ahead = waiting
+                .iter()
+                .position(|&t| t == me)
+                .unwrap_or(waiting.len());
             let s = *count as usize > ahead;
             if s && take {
                 *count -= 1;
@@ -1675,6 +1678,12 @@ static CLOCK_SHIFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64:
 /// The guest's clock in µs.
 pub fn guest_us() -> u64 {
     (start_time().elapsed().as_micros() as i64 + CLOCK_SHIFT.load(Ordering::Relaxed)).max(0) as u64
+}
+
+/// The guest's clock in ns: what RDTSC reads (`recomp::rt::set_rdtsc_clock`).
+pub fn guest_ns() -> u64 {
+    (start_time().elapsed().as_nanos() as i64 + CLOCK_SHIFT.load(Ordering::Relaxed) * 1000).max(0)
+        as u64
 }
 
 /// The guest's clock reads `us` now.
@@ -2373,8 +2382,14 @@ fn read_process_memory(c: &mut Cpu) -> u32 {
 /// SearchPathA(path, file, extension, n, buf, &file part): the file (with the extension if it
 /// has none) in the folder given, else in the game's folder; its full path into buf.
 fn search_path(c: &mut Cpu) -> u32 {
-    let (dir, file, ext, n, buf, part) =
-        (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
+    let (dir, file, ext, n, buf, part) = (
+        arg(c, 0),
+        arg(c, 1),
+        arg(c, 2),
+        arg(c, 3),
+        arg(c, 4),
+        arg(c, 5),
+    );
     let mut name = cstr(file);
     if ext != 0 && !name.rsplit(['\\', '/']).next().unwrap_or("").contains('.') {
         name += &cstr(ext);
@@ -2445,7 +2460,8 @@ fn map_view_of_file(c: &mut Cpu) -> u32 {
     let n = if n == 0 { len } else { (n as u64).min(len) } as u32;
     let p = alloc(n.max(1));
     let pos = g.stream_position().unwrap_or(0);
-    let ok = g.seek(SeekFrom::Start(at)).is_ok() && g.read_exact(mem().slice(p, n as usize)).is_ok();
+    let ok =
+        g.seek(SeekFrom::Start(at)).is_ok() && g.read_exact(mem().slice(p, n as usize)).is_ok();
     let _ = g.seek(SeekFrom::Start(pos));
     drop(g);
     if !ok {
@@ -2465,7 +2481,9 @@ fn unmap_view_of_file(c: &mut Cpu) -> u32 {
     if write {
         let mut g = f.lock().unwrap();
         let pos = g.stream_position().unwrap_or(0);
-        let _ = g.seek(SeekFrom::Start(at)).and_then(|_| g.write_all(mem().slice(p, n as usize)));
+        let _ = g
+            .seek(SeekFrom::Start(at))
+            .and_then(|_| g.write_all(mem().slice(p, n as usize)));
         let _ = g.seek(SeekFrom::Start(pos));
     }
     free(p);
@@ -2512,10 +2530,22 @@ fn no_console(_: &mut Cpu) -> u32 {
     0
 }
 
-/// GetDiskFreeSpaceA(root, sectors a cluster, bytes a sector, free clusters, clusters): 1 GB
-/// free of 2 GB.
+/// Sectors a cluster, bytes a sector, free clusters, clusters of a drive: 1 GB free of 2 GB,
+/// the CD (D:) full as every CD is. Games tell a CD from a copy on a hard disk by it (POD
+/// before the championship's end video: "Please insert POD CD-ROM").
+fn disk_space(drive: u8) -> [u32; 4] {
+    match drive.to_ascii_uppercase() {
+        b'D' => [1, 2048, 0, 330_000],
+        _ => [8, 512, 262_144, 524_288],
+    }
+}
+
+/// GetDiskFreeSpaceA(root, sectors a cluster, bytes a sector, free clusters, clusters); no
+/// root: the current drive.
 fn get_disk_free_space(c: &mut Cpu) -> u32 {
-    for (k, v) in [(1, 8), (2, 512), (3, 262_144), (4, 524_288)] {
+    let root = arg(c, 0);
+    let drive = if root == 0 { b'C' } else { mem().rd8(root) };
+    for (k, v) in (1..).zip(disk_space(drive)) {
         if arg(c, k) != 0 {
             mem().wr32(arg(c, k), v);
         }
@@ -2536,16 +2566,23 @@ fn read_file(c: &mut Cpu) -> u32 {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    let dst = mem().slice(buf, n as usize);
-    let mut f = f.lock().unwrap();
-    let mut got = 0;
-    while got < dst.len() {
-        match f.read(&mut dst[got..]) {
-            Ok(0) => break,
-            Ok(k) => got += k,
-            Err(_) => return 0,
-        }
+    if buf < 0x10000 && n != 0 {
+        log!("ReadFile of {n:#x} bytes to {buf:#x}: no access");
+        set_last_error(998); // ERROR_NOACCESS
+        return 0;
     }
+    // read beside guest memory and put in at once: a picture between logic frames does not
+    // wait for the disk (`hold_memory`)
+    let mut data = Vec::new();
+    let read = (&mut *f.lock().unwrap())
+        .take(n as u64)
+        .read_to_end(&mut data);
+    if read.is_err() {
+        return 0;
+    }
+    let got = data.len();
+    let _memory = super::hold_memory();
+    mem().slice(buf, got).copy_from_slice(&data);
     if done != 0 {
         mem().wr32(done, got as u32);
     }
@@ -2929,7 +2966,16 @@ fn exit_process_from_terminate(c: &mut Cpu) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::inside;
+    use super::{disk_space, inside};
+
+    #[test]
+    fn a_cd_has_no_free_space() {
+        // POD's CD check (0x4a9258) takes a drive with free clusters for a copy
+        assert_eq!(disk_space(b'D')[2], 0);
+        assert_eq!(disk_space(b'd')[2], 0);
+        // the hard disk has room for saves
+        assert!(disk_space(b'C')[2] > 0);
+    }
 
     #[test]
     fn writes_inside_the_game_folder_also_into_missing_folders() {

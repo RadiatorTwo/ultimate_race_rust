@@ -1,7 +1,9 @@
 # PLAN — Ultim@te Race Pro
 
 The way through: recomp_kit's docs/GUIDE.md. Tick off what is done, note what was learned.
-Framework in `crates/`: copied from recomp_kit b55fe76 2026-12-06, the same as its 850a1de (2026-12-07; this port's framework changes are in it).
+Framework in `crates/`: recomp_kit 1b75d98 (2026-12-23), merged on 2026-12-24 with this port's own changes since 850a1de
+(three-way, file by file). Ours and not in the kit: Glide beside the screen's columns and PowerVR's aspect (widescreen), the
+registry written at every changed value (the kit writes when a changed key is closed).
 
 ## 1. Start
 
@@ -166,10 +168,16 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   sensitivity" (0...100% in steps of 5, `PadSensitivity`: an exponent on the game's curve, 3
   at 0, 1 at 80, 0.5 at 100; 60 by default). Measured: full stick 0.106 at 28 m/s, 0.35 of
   the stick 0.0355 at 29 m/s with + 0xedc set. Not yet felt by the user.
-- [ ] framework behind recomp_kit (50 commits, copied at 850a1de): the kit now has the pad's
-  dead zone row, wheels (`wheel.rs`), the game's own DirectInput force feedback on the pad's
-  motors (`force_feedback.rs`; this game makes effects: 0x4a0db0, 0x4a0fe0), `pads_as_one`.
-  Local changes clash in 8 files (advapi32, dsound, glide, options, run, setup, x87, launcher).
+- [x] framework as recomp_kit 1b75d98 (2026-12-24). `Identity::version` is new. The Gamepad
+  page's dead zone is the kit's now (`options::pad_dead_zone`, `dinput::pad_dead_zone`: one
+  setting for the race, the menus and the game's own joystick; its choices are 0, 3, 5, 8, 10,
+  12, 16, 20, a saved 1, 2 or 15 becomes 10), and `Pad::stick` is raw (gilrs took about 10%
+  off by itself before, under ours). Checked: build, launcher, all tests, a scripted run into
+  a race (widescreen, ~450 fps). Not felt with a pad by the user yet.
+- [ ] from the kit, not used yet: wheels (`wheel.rs`: the steering axis learned, linear), the
+  game's own DirectInput force feedback on the pad's motors (`force_feedback.rs`; this game
+  makes effects: 0x4a0db0, 0x4a0fe0; not checked whether it reaches them now),
+  `pads_as_one`, the `dist` profile of the template (CI builds with fat LTO already).
 - [x] release (tag `v*`): v0.1.0 (2026-12-09), built by CI (Windows zip, Linux tar.gz)
 
 ## Next session

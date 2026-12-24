@@ -18,6 +18,10 @@ pub struct Image {
     pub base: u32,
     pub entry: u32,
     pub sections: Vec<Section>,
+    /// The words that hold an address of the image, when they are not read from its own
+    /// .reloc: an image `combine`d from several (only the first one's headers are kept).
+    /// None: from the headers (`relocated`).
+    pub relocs: Option<Vec<u32>>,
 }
 
 /// One imported function: the IAT slot the game calls through.
@@ -77,6 +81,7 @@ impl Image {
             base,
             entry,
             sections,
+            relocs: None,
         }
     }
 
@@ -136,17 +141,32 @@ impl Image {
     /// The addresses of the words the relocations (.reloc, HIGHLOW entries) name: the places
     /// that hold an address of the image (empty for an image without relocations).
     pub fn relocated(&self) -> Vec<u32> {
-        // images built in memory (tests) may have no headers
-        let word = |o: usize| self.data.get(o..o + 4).map(|_| le32(&self.data, o));
+        if let Some(r) = &self.relocs {
+            return r.clone();
+        }
+        // images built in memory (tests) may have no headers: their first bytes are code, and
+        // a "directory" read from them could lie anywhere (x87_cache overflowed on one)
+        let word = |o: usize| {
+            self.data
+                .get(o..o.checked_add(4)?)
+                .map(|_| le32(&self.data, o))
+        };
         let Some((rva, size)) = word(0x3c).and_then(|pe| {
             let pe = pe as usize;
-            Some((word(pe + 24 + 136)?, word(pe + 24 + 140)?))
+            (self.data.get(..2)? == b"MZ" && word(pe)? == 0x4550)
+                .then_some((word(pe + 24 + 136)?, word(pe + 24 + 140)?))
         }) else {
             return Vec::new();
         };
+        let (Some(start), Some(end)) = (
+            self.base.checked_add(rva),
+            self.base.checked_add(rva).and_then(|s| s.checked_add(size)),
+        ) else {
+            return Vec::new();
+        };
         let mut at = Vec::new();
-        let mut b = self.base + rva;
-        while rva != 0 && b < self.base + rva + size {
+        let mut b = start;
+        while rva != 0 && b < end {
             let (page, len) = (self.u32(b), self.u32(b + 4));
             if len < 8 {
                 break;
@@ -156,10 +176,13 @@ impl Image {
                     .read(b + k, 2)
                     .map_or(0, |e| u16::from_le_bytes([e[0], e[1]]));
                 if e >> 12 == 3 {
-                    at.push(self.base + page + (e & 0xfff) as u32);
+                    at.push(self.base.wrapping_add(page) + (e & 0xfff) as u32);
                 }
             }
-            b += len;
+            let Some(next) = b.checked_add(len) else {
+                break;
+            };
+            b = next;
         }
         at
     }
@@ -187,11 +210,18 @@ impl Image {
     }
 
     /// Several images (each at its own base) as one, for finding and compiling their code
-    /// together. Base and entry are the first one's; the headers of the others are left out.
+    /// together. Base and entry are the first one's; the headers of the others are left out,
+    /// but their relocations are kept (`relocs`): every part's, or none at all when one part
+    /// has none (then every aligned word is a possible pointer, in all of them alike).
     pub fn combine(parts: &[&Image]) -> Image {
         let mut data = Vec::new();
         let mut sections = Vec::new();
+        let mut relocs = Vec::new();
+        let mut all_relocated = true;
         for img in parts {
+            let r = img.relocated();
+            all_relocated &= !r.is_empty();
+            relocs.extend(r);
             let at = data.len() as u32;
             data.extend_from_slice(&img.data);
             sections.extend(img.sections.iter().map(|s| Section {
@@ -205,6 +235,7 @@ impl Image {
             base: parts[0].base,
             entry: parts[0].entry,
             sections,
+            relocs: Some(if all_relocated { relocs } else { Vec::new() }),
         }
     }
 

@@ -66,7 +66,14 @@ fn mmio_open(c: &mut Cpu) -> u32 {
     };
     let mut t = files();
     let h = t.keys().next_back().map_or(0x4d00, |k| k + 4);
-    t.insert(h, File { f, buf: 0, buf_at: 0 });
+    t.insert(
+        h,
+        File {
+            f,
+            buf: 0,
+            buf_at: 0,
+        },
+    );
     h
 }
 
@@ -96,6 +103,7 @@ fn read_into(f: &mut std::fs::File, dst: &mut [u8]) -> usize {
 /// mmioRead(h, buffer, n): the bytes read, -1 for a bad handle.
 fn mmio_read(c: &mut Cpu) -> u32 {
     let (h, buf, n) = (arg(c, 0), arg(c, 1), arg(c, 2));
+    let _memory = super::hold_memory();
     let mut t = files();
     let Some(f) = t.get_mut(&h) else {
         return u32::MAX;
