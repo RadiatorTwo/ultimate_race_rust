@@ -73,13 +73,20 @@ registry written at every changed value (the kit writes when a changed key is cl
 - [x] widescreen (Hor+, 2026-12-14, `src/wide.rs`, F10 Display "Widescreen", on by default):
   the race's view rectangle (0x4a05e0) 1 / k wider around the screen's middle (16:9: x -106
   to 746), focal length (0x48ac10) and HUD scale (0x786460) from the game's own width, so
-  the height and sizes stay and the sides show more; the HUD's edge parts follow the
-  rectangle's edges. kit: Glide `set_columns` (the game never calls grClipWindow) and the
-  viewport reaching beside the screen's columns in `View::Hud` (GL cut everything outside
+  the height and sizes stay and the sides show more. kit: Glide `set_columns` (the game
+  never calls grClipWindow) and the viewport reaching beside the screen's columns in `View::Hud` (GL cut everything outside
   it; `left` uniform), PowerVR (`pvr.rs`) takes the game's aspect too. Checked: 16:9 window,
-  Glide, sides filled (seen by the user). Not checked yet: PowerVR, the other camera views,
-  changing the window size or the setting in a race, split screen / replays if the game
-  has them.
+  Glide, sides filled (seen by the user). Not checked yet: the other camera views, changing
+  the window size or the setting in a race.
+- [x] the HUD in widescreen (2026-12-28, `src/hud.rs`): the game places every part from the
+  view's left edge, so all but the lap time stood too far left (speed, time left, map,
+  position, messages, names above the cars, the choice of the transmission, whose buttons the
+  mouse hit beside their picture). Each part now goes to its own edge or stays in
+  the middle: the six functions that draw the HUD get their x moved, whole parts (map, radar,
+  menus, names, results) by a side of their own, the table of texts by each entry's x.
+  Checked by scripted runs: training and a race against the computer cars at 16:9 (Glide) and
+  21:9 (PowerVR), 4:3 as before, the click on the manual transmission, WRONG WAY, TIME OVER,
+  the demo, the finishing list. Not checked: a network game (its messages, the arena mode).
 - [x] launcher in the game's look (`launcher/src/look.rs`): rust-brown brushed ground, teal
   metal frames, salmon outlined text, red chrome title, amber Play with a chequered flag, its
   own icon; all drawn in code. Tabs Game, Display (`Game::options`: fullscreen, resolution,

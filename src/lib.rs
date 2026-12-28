@@ -3,6 +3,7 @@
 
 pub mod drive;
 pub mod hooks;
+pub mod hud;
 pub mod menu;
 pub mod packet;
 pub mod pad;

@@ -14,7 +14,7 @@
 //! In a wide race the rectangle is 1 / k times wider (k = (4/3) / aspect), centred as before:
 //! x from -106 to 746 at 16:9. The focal length and the HUD's scale stay those of the game's
 //! own width, so the picture keeps its height and size and reaches further to the sides; the
-//! HUD's corners go to the frame's edges, the speedometer stays in the middle. The renderers
+//! HUD's parts go to the frame's edges or stay in the middle (`hud.rs`). The renderers
 //! draw the screen's 640 columns in the frame's 4:3 middle and what lies beside them at the
 //! sides (Glide: `View::Hud(0.5)`; PowerVR: `pvr.rs`).
 //!
@@ -167,6 +167,7 @@ pub fn race_frame(c: &mut Cpu) {
     // sets one: grSstWinOpen's whole screen) over the view's columns as well
     let m = mem();
     let (x0, w) = (m.rd32(view + VIEW_X) as i32, m.rd32(view + VIEW_W) as i32);
+    crate::hud::set_view(own.map_or(w as u32, |(own, _)| kept(view, own)), w as u32);
     use win32::platform::glide;
     glide::set_view(glide::View::Hud(0.5));
     glide::set_columns(Some((x0, x0 + w)));

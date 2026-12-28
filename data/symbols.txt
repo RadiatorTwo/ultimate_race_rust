@@ -39,3 +39,19 @@
 0x47ea20 frame_begin  sends every object of ours as a packet (0x47fad0, 0x47f5e0) and builds the table at 0x7b8000 anew from the packets (0x47e9f0, 0x47f3d0), every frame, also without a network
 0x47f370 state_pack  edx a car's state into the packet ecx: place in whole mm (24 bits), three 16-bit angles, speed and turning speed as 16-bit floats (0x47eca0: 10 binary digits, cut off). Hooked (packet.rs)
 0x47f1c0 state_unpack  edx a packet into the car's state ecx. Hooked (packet.rs)
+
+0x41a7d0 hud_quad  ecx the list; stack x y w h (640x480 units), texture corners, depth, texture, flags; the screen's x is x * 0x786460 + 0x7af890 (the view's left edge). Hooked (hud.rs), as the five below
+0x419330 hud_text  stack x y size spacing ... text at argument 6, font 7; 0x419250 and 0x4199e0 format it (printf)
+0x419bb0 hud_text_alpha  the same with a translucency, text at argument 5; 0x419ac0 formats it
+0x41aba0 hud_triangle  8 floats, then three corners as doubles
+0x41b6b0 hud_corners  four corners as floats
+0x41af10 hud_poly  a polygon around x, y
+0x41a2b0 hud_text_centred  centred on the screen (0x41a3b0 with a translucency)
+0x420bf0 hud_texts  draws the table 0x5212f0 (31 entries of 0x80 bytes, filled from InGame.txt by 0x422b70: + 1 text, + 0x5c x, + 0x60 y, + 0x64 size, + 0x6c its function, + 0x7c flags: 1 blinks, 2 centred on x, 4 shown, 0x10 ends at x)
+0x420650 hud_names  the names above the cars (key N), around x = 320
+0x41dbb0 hud_revs  the engine's speed, the coloured arc
+0x41bcf0 hud_map  the track's map with the cars (0x41c490)
+0x41c850 hud_radar  the nearest cars, at x 32
+0x41f4d0 race_menu_draw  a menu in the race with its cursor (0x41e460); the mouse on it 0x41f540
+0x422d70 hud_messages  by the race's state: transmission, TIME OVER, DEMO, results (0x44e360)
+0x423670 hud_countdown  3 2 1 GO
