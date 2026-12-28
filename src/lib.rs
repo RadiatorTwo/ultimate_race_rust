@@ -8,6 +8,7 @@ pub mod lod;
 pub mod menu;
 pub mod packet;
 pub mod pad;
+pub mod shadow;
 pub mod wide;
 
 use recomp::smc::SmcSpec;

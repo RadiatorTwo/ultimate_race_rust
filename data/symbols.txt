@@ -60,4 +60,12 @@
 0x47bc80 car_levels_default  the table's 400, 625, 900 by 0x47bc30 (ecx level, the square's double); 0x47bcc0 sets 1e8: always the first (called at 0x46264c)
 0x47a140 model_draw  ecx the model, edx its level: its faces into the list 0x7d3578; a face beyond the list's + 0x14 is left out
 0x48ad10 lists_make  a picture's two lists (0x56b3e4, 0x56b3e8): (0x53476c + 150) * 10 faces of 28 bytes (+ 0 start, + 8 next, + 0x14 two thirds: the end for objects, + 0x1c number), four times as many vertices of 60 bytes (+ 4, + 0x18, + 0x20). Hooked (lod.rs)
-0x4815c0 car_shadow_add  a car among the nearest that get a shadow (0x7c0fa0, number 0x56b388): 1, 2 or 4 by 0x509ea4 (the setting SHADOW)
+0x4815c0 car_shadow_add  a car among the nearest (0x7c0fa0: 8 of 0xf0 bytes, number 0x56b388) by the setting SHADOW 0x509ea4 (1 NONE, 2 LOW, 3 HIGH): by day those with a shadow (0, 2, 8), by night those whose headlights light the road (1, 2, 4; only cars with + 0x80 bit 7). Hooked (shadow.rs)
+0x481760 car_shadows_make  the shadows or lights of the cars in the table 0x7c0fa0 into a list (ecx)
+0x40c7e0 shadow_make  a car's shadow volume into a list (+ 0x24, 8 of 0x1a58 bytes, number + 0x19884)
+0x40d0e0 shadows_cut  a list's faces cut by its shadow volumes
+0x40db60 headlight_make  a car's light into a list (+ 0xd2e4, 6 of 0x20f0 bytes, each + 0x20d0 in use); the model is PHARE.OBC
+0x40dff0 headlights_cut  a list's faces cut by its lights, their places freed
+0x404220 sun_shadow  0x555f84: how dark the sun's shadows are (0..80, 0 by night)
+0x405d90 track_time_read  WEATHERNIGHTTYPE and its times from the track's text into 0x5096e4 (-1 none, 1 day, 2 night after 120 s) and behind it
+0x406070 time_of_day  moves the hour's target 0x54c2a8 (the hour itself 0x54c2a0) by the type 0x5096e4 or the mode 0x5096a0 (0 cycle, 1 night, 2 dawn, 3 day)

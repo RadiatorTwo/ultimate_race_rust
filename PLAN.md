@@ -203,10 +203,17 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   faces, 3000 of them for cars and objects, the rest left out: with full cars 2485 at the castle's
   start, 2991 with PowerVR later on, so they are made twice as long (hook on 0x48ad10). Checked by
   scripted races against seven cars: canyon, desert, castle in both
-  directions, city (Glide), castle (PowerVR), a second race in one run. Not checked: a race at
-  night, a network game.
-- [ ] the shadows of the other cars: only the nearest have one (0x4815c0: 1, 2 or 4 cars by the
-  game's Detail Settings, "SHADOW"), and it appears in plain sight. Found 2026-12-28, not changed.
+  directions, city (Glide), castle (PowerVR), a second race in one run,
+  one race with the night forced. Not checked: a network game.
+- [x] the shadows of the other cars: only the nearest two had one with SHADOW LOW, and it appeared
+  in plain sight. LOW now has the 8 of HIGH, all the game's table holds (shadow.rs, hook on
+  0x4815c0); NONE as before. Checked by screenshots on several tracks (Glide) and one with
+  PowerVR. In a network game with more than 8 cars the 8 nearest have one.
+  By night (0x555f84 = 0) the same table holds the cars whose headlights light the road (1, 2 or
+  4). Tried with all eight: the cars behind light everything around the player's car, the night
+  looks like day; so left as the game has it.
+  A "Night Race" (the track's WEATHERNIGHTTYPE 2) begins by day and gets dark after 120 s: the
+  game's own way (0x406070), not a fault.
 - [ ] from the kit, not used yet: wheels (`wheel.rs`: the steering axis learned, linear), the
   game's own DirectInput force feedback on the pad's motors (`force_feedback.rs`; this game
   makes effects: 0x4a0db0, 0x4a0fe0; not checked whether it reaches them now),
