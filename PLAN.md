@@ -197,6 +197,16 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
      faster than the original at 30 fps, which cut off speed as well.
   Checked with scripted runs at five frame rates (Glide). Not checked: a network game, PowerVR
   (the same driving code), a drive by the user.
+- [x] the cars' level of detail (2026-12-28, `src/lod.rs`): cars a few metres ahead became boxes.
+  The game's own rule (0x47bb90): four models of ~170, 74, 50 and 35 faces, changed at 20, 25
+  and 30 m, made for 640x480. Now the full model at every distance. A picture's lists held 4500
+  faces, 3000 of them for cars and objects, the rest left out: with full cars 2485 at the castle's
+  start, 2991 with PowerVR later on, so they are made twice as long (hook on 0x48ad10). Checked by
+  scripted races against seven cars: canyon, desert, castle in both
+  directions, city (Glide), castle (PowerVR), a second race in one run. Not checked: a race at
+  night, a network game.
+- [ ] the shadows of the other cars: only the nearest have one (0x4815c0: 1, 2 or 4 cars by the
+  game's Detail Settings, "SHADOW"), and it appears in plain sight. Found 2026-12-28, not changed.
 - [ ] from the kit, not used yet: wheels (`wheel.rs`: the steering axis learned, linear), the
   game's own DirectInput force feedback on the pad's motors (`force_feedback.rs`; this game
   makes effects: 0x4a0db0, 0x4a0fe0; not checked whether it reaches them now),

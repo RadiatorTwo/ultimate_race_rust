@@ -55,3 +55,9 @@
 0x41f4d0 race_menu_draw  a menu in the race with its cursor (0x41e460); the mouse on it 0x41f540
 0x422d70 hud_messages  by the race's state: transmission, TIME OVER, DEMO, results (0x44e360)
 0x423670 hud_countdown  3 2 1 GO
+
+0x47bb90 car_draw  ecx the model, stack: the distance's square (double), the car: the model's level (+ 0xc8, 0..3) by (distance * 200 / focal length)^2 in the table 0x533540 (from, to: doubles; 400, 625, 900), then 0x47a140 draws it. The focal length is 200 in a race. Hooked (lod.rs)
+0x47bc80 car_levels_default  the table's 400, 625, 900 by 0x47bc30 (ecx level, the square's double); 0x47bcc0 sets 1e8: always the first (called at 0x46264c)
+0x47a140 model_draw  ecx the model, edx its level: its faces into the list 0x7d3578; a face beyond the list's + 0x14 is left out
+0x48ad10 lists_make  a picture's two lists (0x56b3e4, 0x56b3e8): (0x53476c + 150) * 10 faces of 28 bytes (+ 0 start, + 8 next, + 0x14 two thirds: the end for objects, + 0x1c number), four times as many vertices of 60 bytes (+ 4, + 0x18, + 0x20). Hooked (lod.rs)
+0x4815c0 car_shadow_add  a car among the nearest that get a shadow (0x7c0fa0, number 0x56b388): 1, 2 or 4 by 0x509ea4 (the setting SHADOW)
