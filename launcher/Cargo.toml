@@ -1,7 +1,7 @@
 [package]
 name = "ultimate_race_rust-launcher"
 description = "Launcher for Ultim@te Race Pro in Rust: installation, settings, backups"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 

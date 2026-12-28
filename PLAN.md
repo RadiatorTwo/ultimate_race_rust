@@ -218,7 +218,7 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   game's own DirectInput force feedback on the pad's motors (`force_feedback.rs`; this game
   makes effects: 0x4a0db0, 0x4a0fe0; not checked whether it reaches them now),
   `pads_as_one`, the `dist` profile of the template (CI builds with fat LTO already).
-- [x] release (tag `v*`): v0.1.0 (2026-12-09), built by CI (Windows zip, Linux tar.gz)
+- [x] releases (tag `v*`): v0.1.0 (2026-12-09), v0.2.0 (2026-12-28), built by CI (Windows zip, Linux tar.gz)
 
 ## Next session
 
