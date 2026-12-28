@@ -27,3 +27,15 @@
 0x433ff0 menu_mouse  ecx the menu screen: reads the mouse (into [screen + 8] + 0x44, + 0x48) and finds the control under it; controls from screen + 0x360 along + 4, rectangle x y w h at + 0x58, hidden/disabled at + 0x70, + 0x74, + 0x7c, kind at + 0x394 (0xc: label), name at + 0xc. Hooked (menu.rs)
 0x43a8c0 in_rect  stdcall(x, y, rx, ry, rw, rh)
 0x459910 car_steer  ecx the car: steer left + 0x458, right + 0x460 (doubles), analog + 0x478, + 0x479, speed + 0x598 (m/s) into the wheels' angle + 0xebc; a key's lock 2/3 up to 8.33 m/s, then 1 / ((speed - 8.33) * 0.4 + 1.6); an analog value times 1/3, beyond 8.33 m/s divided by (speed / 69 + 1), held to the key's lock only beyond 0.5, and a fourth of the way to it each call whatever the frame's length (0x839260, seconds); with + 0xedc set (0x459540) every lock is 0.4545 at any speed. Hooked (pad.rs: the stick's angle is set after it)
+0x4a2e60 frame_time  the frame's time in whole ms into 0x785ecc
+0x47f710 cars_step  the frame in steps of 10 ms at most: computer cars (0x45f8d0), others by the network or a replay (0x480d20), the player's forces (0x4661c0) and move (0x45a3d0; the step's length in seconds: double at 0x839260, 1 / it at 0x839268)
+0x454810 car_tyres  the player's tyres for a step (ecx car + 0x5a0, 9 arguments: 6, 7 the slide's clock as a double, 8 the car): the force by the wheel's speed over the road's; a gripping wheel (clock > + 0xcf8 or <= - + 0xcf0) is set to the road's speed (0x4557e4), a sliding one is not, between 0 and - + 0xcf0 a part of the way each step; then grass (+ 0x5cc, + 0x5d0) slows it by 8 or 11 m/s2 (0x44fb90 not 0: 8). Hooked (drive.rs)
+0x459c70 car_wheel_vectors  ecx the car: the four wheels' speeds (+ 0xb90, doubles) as vectors at + 0xc10 by the wheels' angle
+0x458fb0 car_engine  the engine's torque on the wheels' speeds (+ 0xb90), by the step's length; the gear + 0x4b0 (before: + 0x4b4)
+0x459540 car_brakes  the brakes on the wheels' speeds, by the step's length
+0x45f900 ai_cars  every computer car (type 6): its control bits and 0x45ee80
+0x45ee80 ai_car_step  edx the car's index: forces (0x45e8c0: 1, 2 steer, 4 engine, 8 brake), speed (0x45e270), damping (0x45ebe0: 4 m/s2 and a tenth a second), place (0x45d570), ground (0x45d680); all by the step's length
+0x7b8000 cars  the table of objects, 0x11e bytes each, their number at 0x7c1720: + 4 the object's number, + 8 not 0: ours, + 0x2c to be sent, + 0x3d its state: a byte type (3 player, 6 computer), + 2 place, + 0xe quaternion, + 0x1e speed, + 0x2a turning speed (floats)
+0x47ea20 frame_begin  sends every object of ours as a packet (0x47fad0, 0x47f5e0) and builds the table at 0x7b8000 anew from the packets (0x47e9f0, 0x47f3d0), every frame, also without a network
+0x47f370 state_pack  edx a car's state into the packet ecx: place in whole mm (24 bits), three 16-bit angles, speed and turning speed as 16-bit floats (0x47eca0: 10 binary digits, cut off). Hooked (packet.rs)
+0x47f1c0 state_unpack  edx a packet into the car's state ecx. Hooked (packet.rs)

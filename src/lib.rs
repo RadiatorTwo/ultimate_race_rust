@@ -1,8 +1,10 @@
 //! Ultim@te Race Pro recompiled to native code with recomp_kit: who the game is and where it goes beyond
 //! plain Windows. The program (main.rs) runs it; the launcher (launcher/) shows its settings.
 
+pub mod drive;
 pub mod hooks;
 pub mod menu;
+pub mod packet;
 pub mod pad;
 pub mod wide;
 

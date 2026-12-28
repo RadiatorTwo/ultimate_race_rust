@@ -174,6 +174,22 @@ too). Checked: first start with PowerVR chosen, and the start after it, both Pow
   12, 16, 20, a saved 1, 2 or 15 becomes 10), and `Pad::stick` is raw (gilrs took about 10%
   off by itself before, under ours). Checked: build, launcher, all tests, a scripted run into
   a race (widescreen, ~450 fps). Not felt with a pad by the user yet.
+- [x] speed by the frame rate (issue #2, 2026-12-28): no full speed on a straight, a jump when
+  steering. Two causes, both worse the more pictures a second:
+  1. The player's car: a gripping tyre is set back to the road's speed every step, so the
+     engine's push went by the step's length (10 ms at most; 1.6 ms at 600 fps). A sliding
+     tyre is not set back: the jump. `drive.rs` (hook on 0x454810) gives the tyres the
+     difference of a 10 ms step. Full throttle from a standstill, km/h after 12 s at 30 / 60 /
+     120 / 250 / ~500 fps: before 190 / 185 / 179 / 132 / 94, now 191 / 191 / 191 / 192 / 192.
+     Braking, starting again and grass alike too.
+  2. The computer cars: the table of cars is built anew from network packets every frame, the
+     speed in them cut off after 10 binary digits, so they stayed at 115 km/h from 250 fps on.
+     `packet.rs` (hooks on 0x47f370, 0x47f1c0) gives our own packets' exact values back; the
+     packets themselves are as before. Way of the seven cars after 100 s: before 4.31 ... 5.26
+     km at 30 fps, 0.90 ... 3.77 at 250; now 4.48 ... 5.33 and 4.52 ... 5.35. They are 1 to 4%
+     faster than the original at 30 fps, which cut off speed as well.
+  Checked with scripted runs at five frame rates (Glide). Not checked: a network game, PowerVR
+  (the same driving code), a drive by the user.
 - [ ] from the kit, not used yet: wheels (`wheel.rs`: the steering axis learned, linear), the
   game's own DirectInput force feedback on the pad's motors (`force_feedback.rs`; this game
   makes effects: 0x4a0db0, 0x4a0fe0; not checked whether it reaches them now),
